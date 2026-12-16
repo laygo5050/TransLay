@@ -23,6 +23,11 @@ pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
+/// 显示设置变化后延迟重建遮罩用的定时器。
+const TIMER_REBUILD: usize = 1;
+/// 最后一次显示设置变化通知之后等这么久再重建。
+const REBUILD_DELAY_MS: u32 = 1000;
+
 pub struct App {
     hinst: HINSTANCE,
     pub main: HWND,
@@ -112,20 +117,60 @@ pub fn fatal(text: &str) {
 
 impl App {
     fn on_hotkey(&mut self) {
-        if self.overlay.is_none() {
-            self.rebuild_overlay();
-        }
-        if let Some(o) = &mut self.overlay {
-            o.show();
+        // 弹出失败多半是显示设置变了或显卡驱动重置了，重建一次再试；还不行就放弃这次，下次按键再建
+        for attempt in 0..2 {
+            if self.overlay.is_none() {
+                self.rebuild_overlay();
+            }
+            let Some(o) = &mut self.overlay else { return };
+            match o.show() {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("[app] show failed (attempt {}): {e}", attempt + 1);
+                    self.overlay = None;
+                }
+            }
         }
     }
 
-    /// 分辨率或显示器布局变了：截屏和交换链都要按新尺寸重建。先释放旧的，再建新的，
+    /// 显示设置变了（插拔显示器、改分辨率、方向、缩放）。马上释放旧遮罩，
+    /// 等设置稳定下来再重建：切换过程中会连续来好几次通知，那时 DXGI 看到的布局也可能还没更新。
+    /// 这期间按热键会当场重建，不用等。
+    fn on_display_change(&mut self) {
+        eprintln!("[app] display changed, rebuild in {REBUILD_DELAY_MS}ms");
+        self.overlay = None;
+        unsafe {
+            SetTimer(Some(self.main), TIMER_REBUILD, REBUILD_DELAY_MS, None);
+        }
+    }
+
+    fn on_timer(&mut self, id: usize) -> bool {
+        if id != TIMER_REBUILD {
+            return false;
+        }
+        if self.overlay.is_none() {
+            self.rebuild_overlay();
+        }
+        true
+    }
+
+    /// 截屏和交换链都按当前的显示器重建。先释放旧的，再建新的，
     /// 避免同一块屏幕同时存在两个桌面复制。
     fn rebuild_overlay(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_REBUILD);
+        }
         self.overlay = None;
+        let t = Instant::now();
         match Overlay::new(self.hinst) {
-            Ok(o) => self.overlay = Some(o),
+            Ok(o) => {
+                eprintln!(
+                    "[app] overlay rebuilt in {:.1}ms, {} screen(s)",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    o.screen_count()
+                );
+                self.overlay = Some(o);
+            }
             Err(e) => eprintln!("[app] rebuild overlay failed: {e}"),
         }
     }
@@ -216,7 +261,8 @@ unsafe extern "system" fn main_proc(
     }
     let handled = match msg {
         WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
-        WM_DISPLAYCHANGE => with_app(|app| app.rebuild_overlay()),
+        WM_DISPLAYCHANGE => with_app(|app| app.on_display_change()),
+        WM_TIMER => with_app(|app| app.on_timer(wparam.0).then_some(())).flatten(),
         WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),
         _ => with_app(|app| app.on_taskbar_created(msg).then_some(())).flatten(),
     };

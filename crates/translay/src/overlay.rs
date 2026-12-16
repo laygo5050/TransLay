@@ -1,7 +1,11 @@
-//! 截图遮罩：常驻的置顶窗口 + FLIP_DISCARD 交换链。
+//! 截图遮罩：每块显示器一个常驻的置顶窗口，各带一条 FLIP_DISCARD 交换链。
 //!
-//! 按热键时抓一帧桌面，用着色器画成变暗的画面再显示窗口；用户拖动鼠标框选，选区内保持原亮度并画边框。
-//! 设备、交换链、着色器都在启动时建好，所以弹出时只需要抓一帧、画一次，本程序内约 7ms。
+//! 按热键时抓下每块屏幕，用着色器画成变暗的画面再显示窗口；用户拖动鼠标框选，选区内保持原亮度并画边框。
+//! 选区用虚拟桌面坐标（物理像素），可以跨显示器，每个窗口只画落在自己屏幕上的那部分。
+//! 窗口按屏幕分开，而不是一个窗口盖住整个虚拟桌面：每块屏幕能用自己所在显卡的设备、自己的 DPI，
+//! 显存也只占各屏幕大小之和，不是外接矩形那么大。
+//!
+//! 设备、交换链、着色器都在启动时建好，所以弹出时只需要抓一帧、画一次。
 //! 按键到屏幕出现画面的时间（60Hz 屏实测中位数约 20ms）主要取决于 DWM 在哪次刷新合成，
 //! 再压缩程序内的耗时也不会更早出现，见 docs/ARCHITECTURE.md 的"性能实测"。
 
@@ -19,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Interface, PCSTR, PCWSTR, Result, s, w};
 
-use crate::capture::Capture;
+use crate::capture::{self, Capture, Image};
 
 const CLASS: PCWSTR = w!("TransLay.Overlay");
 /// 选区外画面的亮度系数，和原型一致。
@@ -29,8 +33,10 @@ const MIN_SIZE: i32 = 3;
 
 const SHADER: &str = r#"
 cbuffer Params : register(b0) {
-    float4 sel;    // 选区 left, top, right, bottom（像素，右、下不含）；right <= left 表示没有选区
+    float4 sel;    // 选区 left, top, right, bottom（本屏幕内的像素坐标，右、下不含）；right <= left 表示没有选区
     float4 style;  // x: 选区外的亮度系数，y: 边框宽度（像素）
+    int4 tx;       // 屏幕转了方向时截屏纹理仍是面板原本的方向，像素 p 在纹理里的位置是
+    int4 ty;       // (tx.x*p.x + tx.y*p.y + tx.z, ty.x*p.x + ty.y*p.y + ty.z)
 };
 Texture2D shot : register(t0);
 
@@ -40,7 +46,9 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 }
 
 float4 ps(float4 pos : SV_Position) : SV_Target {
-    float3 c = shot.Load(int3(int2(pos.xy), 0)).rgb;
+    int2 ip = int2(pos.xy);
+    int2 t = int2(tx.x * ip.x + tx.y * ip.y + tx.z, ty.x * ip.x + ty.y * ip.y + ty.z);
+    float3 c = shot.Load(int3(t, 0)).rgb;
     float2 p = pos.xy;
     if (sel.z > sel.x) {
         if (p.x >= sel.x && p.x < sel.z && p.y >= sel.y && p.y < sel.w)
@@ -58,16 +66,39 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 struct Params {
     sel: [f32; 4],
     style: [f32; 4],
+    tx: [i32; 4],
+    ty: [i32; 4],
+}
+
+/// 编译好的着色器字节码，各屏幕的设备共用。
+struct Shaders {
+    vs: Vec<u8>,
+    ps: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sel {
     None,
-    Dragging { anchor: (i32, i32), cur: (i32, i32) },
+    /// 坐标都是虚拟桌面坐标。
+    Dragging {
+        anchor: (i32, i32),
+        cur: (i32, i32),
+    },
     Done(RECT),
 }
 
 pub struct Overlay {
+    screens: Vec<Screen>,
+    /// 建遮罩时各显示器的位置。弹出前和当前的比一比，不一样就说明错过了显示设置变化，要重建。
+    layout: Vec<RECT>,
+    /// 所有屏幕的外接矩形，虚拟桌面坐标。
+    bounds: RECT,
+    sel: Sel,
+    visible: bool,
+}
+
+/// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
+struct Screen {
     hwnd: HWND,
     cap: Capture,
     swap: IDXGISwapChain1,
@@ -78,15 +109,319 @@ pub struct Overlay {
     /// 截屏纹理和它的着色器视图；纹理换了（分辨率变化）就重建视图。
     srv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     border: f32,
-    sel: Sel,
-    visible: bool,
+    /// 上次画上去的选区（本屏幕内坐标），选区没碰到这块屏幕时为 None。没变就不用重画。
+    drawn: Option<RECT>,
 }
 
 impl Overlay {
     pub fn new(hinst: HINSTANCE) -> Result<Self> {
-        let cap = Capture::new()?;
+        // 先记布局再枚举 DXGI：万一两者之间显示设置变了，弹出前的比对会发现
+        let layout = capture::monitor_rects();
+        let caps = capture::capture_all()?;
+        unsafe { register_class(hinst)? };
+        let shaders = Shaders {
+            vs: compile(s!("vs"), s!("vs_4_0"))?,
+            ps: compile(s!("ps"), s!("ps_4_0"))?,
+        };
+        let mut screens = Vec::new();
+        let mut last_err = None;
+        for cap in caps {
+            let name = cap.name.clone();
+            match unsafe { Screen::new(hinst, cap, &shaders) } {
+                Ok(s) => screens.push(s),
+                Err(e) => {
+                    eprintln!("[overlay] skip {name}: {e}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        if screens.is_empty() {
+            return Err(last_err.unwrap_or_else(|| E_FAIL.into()));
+        }
+        let mut bounds = screens[0].cap.rect;
+        for s in &screens {
+            let r = s.cap.rect;
+            bounds.left = bounds.left.min(r.left);
+            bounds.top = bounds.top.min(r.top);
+            bounds.right = bounds.right.max(r.right);
+            bounds.bottom = bounds.bottom.max(r.bottom);
+            eprintln!(
+                "[overlay] screen {} at ({}, {}) {}x{}, dpi {}",
+                s.cap.name,
+                r.left,
+                r.top,
+                s.cap.width(),
+                s.cap.height(),
+                unsafe { GetDpiForWindow(s.hwnd) }
+            );
+        }
+        Ok(Overlay {
+            screens,
+            layout,
+            bounds,
+            sel: Sel::None,
+            visible: false,
+        })
+    }
+
+    pub fn screen_count(&self) -> usize {
+        self.screens.len()
+    }
+
+    /// 抓下每块屏幕并显示遮罩。遮罩已经显示时什么也不做。
+    /// 返回错误说明显示设置变了或设备出了问题，调用方应丢掉整个 Overlay 重建（已经显示的窗口随之销毁）。
+    pub fn show(&mut self) -> Result<()> {
+        if self.visible {
+            return Ok(());
+        }
+        // 钩子截获按键到主线程开始处理的时间（只有钩子方式才有）
+        let key_age = crate::hotkey::take_press_age_ms();
+        let t0 = Instant::now();
+        if capture::monitor_rects() != self.layout {
+            return Err(Error::new(E_CHANGED_STATE, "显示器布局变了"));
+        }
+        // 先把每块屏幕都抓下来，再显示任何窗口：抢到前台后，原来的前台程序会收起菜单、
+        // 重画标题栏，晚抓的屏幕就不是按键那一刻的样子了
+        for s in &mut self.screens {
+            // 抓不到就不弹：显示上一次的旧画面会误导用户
+            s.cap.grab(0)?;
+        }
+        let t1 = Instant::now();
+        self.sel = Sel::None;
+        // 鼠标所在的屏幕最先显示并拿前台，用户最先看的是它
+        let first = self.screen_at_cursor();
+        let s = &mut self.screens[first];
+        s.update_border();
+        // 先在隐藏状态下画好，显示出来的第一帧就是新画面
+        s.draw(None, DXGI_PRESENT(0))?;
+        let t2 = Instant::now();
+        // 不让 ShowWindow 顺带激活（后台进程激活会失败），前台交给 take_focus。
+        // 和 SW_SHOW 交替实测，画面出现的时间没有差别，但这一步只要约 3ms
         unsafe {
-            register_class(hinst)?;
+            let _ = ShowWindow(s.hwnd, SW_SHOWNA);
+        }
+        let t3 = Instant::now();
+        let focus = unsafe { take_focus(s.hwnd) };
+        let t4 = Instant::now();
+        for (i, s) in self.screens.iter_mut().enumerate() {
+            if i != first {
+                s.update_border();
+                s.draw(None, DXGI_PRESENT(0))?;
+                unsafe {
+                    let _ = ShowWindow(s.hwnd, SW_SHOWNA);
+                }
+            }
+        }
+        let t5 = Instant::now();
+        // 以防隐藏时画的那帧没被采用，再补一帧。实测那帧通常还排在队列里（说明会被用上），
+        // 这时不等它，免得卡住主线程十几毫秒、拖慢紧接着的鼠标拖动
+        for s in &mut self.screens {
+            let _ = s.draw(None, DXGI_PRESENT_DO_NOT_WAIT);
+        }
+        let t6 = Instant::now();
+        self.visible = true;
+        let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+        eprintln!(
+            "[overlay] shown: key->main {} | grab {:.2} | draw {:.2} | show {:.2} | focus {:.2} ({focus}) | others {:.2} | redraw {:.2} | total {:.2} ms",
+            key_age.map_or_else(|| "-".to_string(), |v| format!("{v:.2}")),
+            ms(t0, t1),
+            ms(t1, t2),
+            ms(t2, t3),
+            ms(t3, t4),
+            ms(t4, t5),
+            ms(t5, t6),
+            ms(t0, t6)
+        );
+        Ok(())
+    }
+
+    pub fn hide(&mut self) {
+        if !self.visible {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+            // 前台的那个最后收：先收它的话，系统会把前台交给别的屏幕上还开着的遮罩，
+            // 而不是用户原来在用的程序
+            let fg = GetForegroundWindow();
+            for s in self.screens.iter().filter(|s| s.hwnd != fg) {
+                let _ = ShowWindow(s.hwnd, SW_HIDE);
+            }
+            for s in self.screens.iter().filter(|s| s.hwnd == fg) {
+                let _ = ShowWindow(s.hwnd, SW_HIDE);
+            }
+        }
+        self.visible = false;
+        self.sel = Sel::None;
+    }
+
+    /// 处理遮罩窗口的消息；返回 None 表示交给 DefWindowProc。
+    pub fn handle(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        let origin = self.screens.iter().find(|s| s.hwnd == hwnd)?.cap.rect;
+        // 鼠标坐标是相对这个窗口的，换成虚拟桌面坐标。拖动时鼠标被这个窗口捕获，
+        // 移到别的屏幕上也照样发给它，坐标会超出窗口范围，换算方法不变
+        let pt = (
+            (lparam.0 & 0xFFFF) as i16 as i32 + origin.left,
+            ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 + origin.top,
+        );
+        match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                // 双击选区内部 = 确认；其他位置的双击当成一次新的按下
+                if msg == WM_LBUTTONDBLCLK
+                    && let Sel::Done(r) = self.sel
+                    && contains(r, pt)
+                {
+                    self.confirm();
+                    return Some(LRESULT(0));
+                }
+                self.sel = Sel::Dragging {
+                    anchor: pt,
+                    cur: pt,
+                };
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                self.render();
+            }
+            WM_MOUSEMOVE => {
+                if let Sel::Dragging { anchor, .. } = self.sel {
+                    self.sel = Sel::Dragging { anchor, cur: pt };
+                    self.render();
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Sel::Dragging { .. } = self.sel {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.sel = match self.sel_rect() {
+                        Some(r) if r.right - r.left >= MIN_SIZE && r.bottom - r.top >= MIN_SIZE => {
+                            Sel::Done(r)
+                        }
+                        _ => Sel::None,
+                    };
+                    self.render();
+                }
+            }
+            WM_RBUTTONUP => {
+                if self.sel == Sel::None {
+                    self.hide();
+                } else {
+                    self.sel = Sel::None;
+                    self.render();
+                }
+            }
+            WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_ESCAPE => self.hide(),
+                VK_RETURN => self.confirm(),
+                _ => {}
+            },
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            // 不按系统建议改窗口大小：遮罩始终和屏幕一样大，边框宽度在弹出时按新 DPI 算
+            WM_DPICHANGED => {}
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    /// 确认选区：收起遮罩，把选区图片复制到剪贴板。
+    fn confirm(&mut self) {
+        let Sel::Done(r) = self.sel else { return };
+        // 先收起遮罩，读回像素和写剪贴板放到后面，用户感觉更快
+        self.hide();
+        let t = Instant::now();
+        let result = self
+            .read(r)
+            .and_then(|img| crate::clipboard::copy_image(self.screens[0].hwnd, &img));
+        match result {
+            Ok(()) => eprintln!(
+                "[overlay] copied {}x{} in {:.1}ms",
+                r.right - r.left,
+                r.bottom - r.top,
+                t.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(e) => eprintln!("[overlay] copy failed: {e}"),
+        }
+    }
+
+    /// 读回选区（虚拟桌面坐标）的像素。跨了几块屏幕就分别读出来再拼，不在任何屏幕上的部分是黑色。
+    fn read(&self, r: RECT) -> Result<Image> {
+        let parts: Vec<(&Screen, RECT)> = self
+            .screens
+            .iter()
+            .filter_map(|s| intersect(r, s.cap.rect).map(|p| (s, p)))
+            .collect();
+        let read = |s: &Screen, p: RECT| {
+            s.cap
+                .read_region(offset(p, -s.cap.rect.left, -s.cap.rect.top))
+        };
+        // 整个选区都在一块屏幕上（最常见）：直接用读回来的图，不再拼
+        if let &[(s, p)] = parts.as_slice()
+            && p == r
+        {
+            return read(s, p);
+        }
+        let mut img = Image::black((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        for &(s, p) in &parts {
+            img.paste(&read(s, p)?, p.left - r.left, p.top - r.top);
+        }
+        Ok(img)
+    }
+
+    /// 当前选区（虚拟桌面坐标，右、下不含），已裁到所有屏幕的外接矩形内。
+    fn sel_rect(&self) -> Option<RECT> {
+        match self.sel {
+            Sel::None => None,
+            Sel::Done(r) => Some(r),
+            Sel::Dragging {
+                anchor: (ax, ay),
+                cur: (cx, cy),
+            } => {
+                let b = self.bounds;
+                Some(RECT {
+                    left: ax.min(cx).clamp(b.left, b.right),
+                    top: ay.min(cy).clamp(b.top, b.bottom),
+                    right: (ax.max(cx) + 1).clamp(b.left, b.right),
+                    bottom: (ay.max(cy) + 1).clamp(b.top, b.bottom),
+                })
+            }
+        }
+    }
+
+    /// 选区变了以后重画。只画选区（连边框）碰到过或正碰到的屏幕，在一块屏幕里拖动时别的屏幕不动。
+    fn render(&mut self) {
+        let sel = self.sel_rect();
+        for s in &mut self.screens {
+            let local = s.local_sel(sel);
+            if local != s.drawn
+                && let Err(e) = s.draw(local, DXGI_PRESENT(0))
+            {
+                eprintln!("[overlay] draw failed on {}: {e}", s.cap.name);
+            }
+        }
+    }
+
+    fn screen_at_cursor(&self) -> usize {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return 0;
+        }
+        self.screens
+            .iter()
+            .position(|s| contains(s.cap.rect, (pt.x, pt.y)))
+            .unwrap_or(0)
+    }
+}
+
+impl Screen {
+    unsafe fn new(hinst: HINSTANCE, cap: Capture, shaders: &Shaders) -> Result<Self> {
+        unsafe {
             let hwnd = CreateWindowExW(
                 // NOREDIRECTIONBITMAP：内容全由交换链提供，省掉一张屏幕大小的 GDI 重定向位图
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -102,14 +437,31 @@ impl Overlay {
                 Some(hinst),
                 None,
             )?;
-            Self::build(hwnd, cap).inspect_err(|_| {
+            Self::build(hwnd, cap, shaders).inspect_err(|_| {
                 let _ = DestroyWindow(hwnd);
             })
         }
     }
 
-    unsafe fn build(hwnd: HWND, cap: Capture) -> Result<Self> {
+    unsafe fn build(hwnd: HWND, cap: Capture, shaders: &Shaders) -> Result<Self> {
         unsafe {
+            // 进程是每显示器 DPI 感知（第 2 版），窗口坐标就是物理像素，不该被系统缩放；万一不是，日志里能看到
+            let mut rc = RECT::default();
+            GetWindowRect(hwnd, &mut rc)?;
+            if rc != cap.rect {
+                eprintln!(
+                    "[overlay] window for {} is at ({}, {})-({}, {}), expected ({}, {})-({}, {})",
+                    cap.name,
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom,
+                    cap.rect.left,
+                    cap.rect.top,
+                    cap.rect.right,
+                    cap.rect.bottom
+                );
+            }
             let dxgi_device: IDXGIDevice1 = cap.device.cast()?;
             // 拖动框选时每次鼠标移动都会重画，只排一帧，减少跟手延迟
             dxgi_device.SetMaximumFrameLatency(1)?;
@@ -133,16 +485,12 @@ impl Overlay {
             let mut rtv = None;
             cap.device
                 .CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-
             let mut vs = None;
-            cap.device.CreateVertexShader(
-                &compile(s!("vs"), s!("vs_4_0"))?,
-                None,
-                Some(&mut vs),
-            )?;
+            cap.device
+                .CreateVertexShader(&shaders.vs, None, Some(&mut vs))?;
             let mut ps = None;
             cap.device
-                .CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
+                .CreatePixelShader(&shaders.ps, None, Some(&mut ps))?;
             let bd = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Params>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -153,7 +501,7 @@ impl Overlay {
             cap.device.CreateBuffer(&bd, None, Some(&mut params))?;
 
             let missing = || Error::from(E_POINTER);
-            let mut o = Overlay {
+            let mut s = Screen {
                 hwnd,
                 cap,
                 swap,
@@ -162,225 +510,63 @@ impl Overlay {
                 ps: ps.ok_or_else(missing)?,
                 params: params.ok_or_else(missing)?,
                 srv: None,
-                border: (GetDpiForWindow(hwnd) as f32 / 96.0).round().max(1.0),
-                sel: Sel::None,
-                visible: false,
+                border: 1.0,
+                drawn: None,
             };
+            s.update_border();
 
             // 预热：隐藏状态下抓一帧画一次，第一次真正弹出时就不用等驱动和着色器初始化
             for _ in 0..20 {
-                match o.cap.grab(100) {
-                    Ok(_) if o.cap.frame.is_some() => break,
+                match s.cap.grab(100) {
+                    Ok(_) if s.cap.frame.is_some() => break,
                     Ok(_) => {}
                     Err(e) => {
-                        eprintln!("[overlay] warm-up grab failed: {e}");
+                        eprintln!("[overlay] warm-up grab failed on {}: {e}", s.cap.name);
                         break;
                     }
                 }
             }
-            o.render();
-            Ok(o)
+            let _ = s.draw(None, DXGI_PRESENT(0));
+            Ok(s)
         }
     }
 
-    /// 抓一帧桌面并显示遮罩。遮罩已经显示时什么也不做。
-    pub fn show(&mut self) {
-        if self.visible {
-            return;
-        }
-        // 钩子截获按键到主线程开始处理的时间（只有钩子方式才有）
-        let key_age = crate::hotkey::take_press_age_ms();
-        let t0 = Instant::now();
-        if let Err(e) = self.cap.grab(0) {
-            // 抓不到就不弹：显示上一次的旧画面会误导用户
-            eprintln!("[overlay] grab failed: {e}");
-            return;
-        }
-        let t1 = Instant::now();
-        self.sel = Sel::None;
-        // 先在隐藏状态下画好，显示出来的第一帧就是新画面
-        self.render();
-        let t2 = Instant::now();
-        // 不让 ShowWindow 顺带激活（后台进程激活会失败），前台交给 take_focus。
-        // 和 SW_SHOW 交替实测，画面出现的时间没有差别，但这一步只要约 3ms
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-        }
-        let t3 = Instant::now();
-        let focus = unsafe { self.take_focus() };
-        let t4 = Instant::now();
-        // 以防隐藏时画的那帧没被采用，再补一帧。实测那帧通常还排在队列里（说明会被用上），
-        // 这时不等它，免得卡住主线程十几毫秒、拖慢紧接着的鼠标拖动
-        self.draw(DXGI_PRESENT_DO_NOT_WAIT);
-        let t5 = Instant::now();
-        self.visible = true;
-        let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
-        eprintln!(
-            "[overlay] shown: key->main {} | grab {:.2} | draw {:.2} | show {:.2} | focus {:.2} ({focus}) | redraw {:.2} | total {:.2} ms",
-            key_age.map_or_else(|| "-".to_string(), |v| format!("{v:.2}")),
-            ms(t0, t1),
-            ms(t1, t2),
-            ms(t2, t3),
-            ms(t3, t4),
-            ms(t4, t5),
-            ms(t0, t5)
-        );
+    /// 边框宽度跟着屏幕缩放走：100% 时 1 像素，200% 时 2 像素。
+    fn update_border(&mut self) {
+        self.border = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0)
+            .round()
+            .max(1.0);
     }
 
-    pub fn hide(&mut self) {
-        if !self.visible {
-            return;
-        }
-        unsafe {
-            let _ = ReleaseCapture();
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-        self.visible = false;
-        self.sel = Sel::None;
-    }
-
-    /// 处理遮罩窗口的消息；返回 None 表示交给 DefWindowProc。
-    pub fn handle(
-        &mut self,
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<LRESULT> {
-        if hwnd != self.hwnd {
-            return None;
-        }
-        let pt = (
-            (lparam.0 & 0xFFFF) as i16 as i32,
-            ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-        );
-        match msg {
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                // 双击选区内部 = 确认；其他位置的双击当成一次新的按下
-                if msg == WM_LBUTTONDBLCLK
-                    && let Sel::Done(r) = self.sel
-                    && pt.0 >= r.left
-                    && pt.0 < r.right
-                    && pt.1 >= r.top
-                    && pt.1 < r.bottom
-                {
-                    self.confirm();
-                    return Some(LRESULT(0));
-                }
-                self.sel = Sel::Dragging {
-                    anchor: pt,
-                    cur: pt,
-                };
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-                self.render();
-            }
-            WM_MOUSEMOVE => {
-                if let Sel::Dragging { anchor, .. } = self.sel {
-                    self.sel = Sel::Dragging { anchor, cur: pt };
-                    self.render();
-                }
-            }
-            WM_LBUTTONUP => {
-                if let Sel::Dragging { .. } = self.sel {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                    let r = self.sel_rect();
-                    let big_enough = r.right - r.left >= MIN_SIZE && r.bottom - r.top >= MIN_SIZE;
-                    self.sel = if big_enough { Sel::Done(r) } else { Sel::None };
-                    self.render();
-                }
-            }
-            WM_RBUTTONUP => {
-                if self.sel == Sel::None {
-                    self.hide();
-                } else {
-                    self.sel = Sel::None;
-                    self.render();
-                }
-            }
-            WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
-                VK_ESCAPE => self.hide(),
-                VK_RETURN => self.confirm(),
-                _ => {}
-            },
-            WM_ERASEBKGND => return Some(LRESULT(1)),
-            _ => return None,
-        }
-        Some(LRESULT(0))
-    }
-
-    /// 确认选区：收起遮罩，把选区图片复制到剪贴板。
-    fn confirm(&mut self) {
-        let Sel::Done(r) = self.sel else { return };
-        // 先收起遮罩，读回像素和写剪贴板放到后面，用户感觉更快
-        self.hide();
-        let t = Instant::now();
-        let result = self
-            .cap
-            .read_region(r)
-            .and_then(|img| crate::clipboard::copy_image(self.hwnd, &img));
-        match result {
-            Ok(()) => eprintln!(
-                "[overlay] copied {}x{} in {:.1}ms",
-                r.right - r.left,
-                r.bottom - r.top,
-                t.elapsed().as_secs_f64() * 1000.0
-            ),
-            Err(e) => eprintln!("[overlay] copy failed: {e}"),
-        }
-    }
-
-    /// 当前选区（屏幕内像素坐标，右、下不含），已裁到屏幕范围内。
-    fn sel_rect(&self) -> RECT {
-        match self.sel {
-            Sel::None => RECT::default(),
-            Sel::Done(r) => r,
-            Sel::Dragging {
-                anchor: (ax, ay),
-                cur: (cx, cy),
-            } => {
-                let (w, h) = (self.cap.width() as i32, self.cap.height() as i32);
-                RECT {
-                    left: ax.min(cx).clamp(0, w),
-                    top: ay.min(cy).clamp(0, h),
-                    right: (ax.max(cx) + 1).clamp(0, w),
-                    bottom: (ay.max(cy) + 1).clamp(0, h),
-                }
-            }
-        }
-    }
-
-    fn render(&mut self) {
-        self.draw(DXGI_PRESENT(0));
+    /// 选区（虚拟桌面坐标）换成本屏幕坐标；选区连边框都碰不到这块屏幕时为 None。
+    fn local_sel(&self, sel: Option<RECT>) -> Option<RECT> {
+        let r = offset(sel?, -self.cap.rect.left, -self.cap.rect.top);
+        let b = self.border as i32;
+        let (w, h) = (self.cap.width() as i32, self.cap.height() as i32);
+        (r.left - b < w && r.right + b > 0 && r.top - b < h && r.bottom + b > 0).then_some(r)
     }
 
     /// 画一帧并 Present。交换链只排一帧（SetMaximumFrameLatency(1)），上一帧还没上屏时
     /// 普通 Present 会等它；传 DXGI_PRESENT_DO_NOT_WAIT 则直接放弃这一帧。
-    fn draw(&mut self, present: DXGI_PRESENT) {
-        let Some(frame) = self.cap.frame.clone() else {
-            return;
-        };
+    fn draw(&mut self, sel: Option<RECT>, present: DXGI_PRESENT) -> Result<()> {
+        let frame = self.cap.frame.clone().ok_or_else(|| Error::from(E_FAIL))?;
         unsafe {
             if self.srv.as_ref().is_none_or(|(t, _)| *t != frame) {
+                self.srv = None;
                 let mut v = None;
-                if let Err(e) = self
-                    .cap
+                self.cap
                     .device
-                    .CreateShaderResourceView(&frame, None, Some(&mut v))
-                {
-                    eprintln!("[overlay] create SRV failed: {e}");
-                    return;
-                }
+                    .CreateShaderResourceView(&frame, None, Some(&mut v))?;
                 self.srv = v.map(|v| (frame.clone(), v));
             }
-            let Some((_, srv)) = &self.srv else { return };
-            let r = self.sel_rect();
+            let (_, srv) = self.srv.as_ref().ok_or_else(|| Error::from(E_POINTER))?;
+            let r = sel.unwrap_or_default();
+            let t = self.cap.texel_transform();
             let p = Params {
                 sel: [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32],
                 style: [DIM, self.border, 0.0, 0.0],
+                tx: [t[0], t[1], t[2], 0],
+                ty: [t[3], t[4], t[5], 0],
             };
             let ctx = &self.cap.context;
             ctx.UpdateSubresource(&self.params, 0, None, &p as *const Params as *const _, 0, 0);
@@ -400,47 +586,75 @@ impl Overlay {
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             ctx.Draw(3, 0);
-            let _ = self.swap.Present(0, present);
-        }
-    }
-
-    /// 把遮罩设为前台窗口，Esc、回车才能收到。
-    /// 返回用了哪种办法，写进日志。
-    unsafe fn take_focus(&self) -> &'static str {
-        unsafe {
-            let is_fg = || GetForegroundWindow() == self.hwnd;
-            if SetForegroundWindow(self.hwnd).as_bool() && is_fg() {
-                return "direct";
+            self.drawn = sel;
+            let hr = self.swap.Present(0, present);
+            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+                // DO_NOT_WAIT 时队列满了：这一帧放弃，屏幕上的那帧内容一样
+                return Ok(());
             }
-            // 系统只允许"最后一次输入来自本进程"的程序抢前台。热键来自低级钩子时本进程不满足，
-            // 自己补发一个无效按键（和钩子里防开始菜单的是同一个）再试
-            crate::hotkey::send_noop_key();
-            if SetForegroundWindow(self.hwnd).as_bool() && is_fg() {
-                return "noop-input";
-            }
-            // 最后的办法：临时挂到前台线程的输入队列上。对方线程卡死时可能连带我们，所以只作后备
-            let fg = GetForegroundWindow();
-            let fg_tid = GetWindowThreadProcessId(fg, None);
-            let me = GetCurrentThreadId();
-            let attached =
-                fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, true).as_bool();
-            let _ = BringWindowToTop(self.hwnd);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
-            if attached {
-                let _ = AttachThreadInput(me, fg_tid, false);
-            }
-            if is_fg() { "attach" } else { "FAILED" }
+            hr.ok()
         }
     }
 }
 
-impl Drop for Overlay {
+impl Drop for Screen {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+/// 把遮罩设为前台窗口，Esc、回车才能收到。
+/// 返回用了哪种办法，写进日志。
+unsafe fn take_focus(hwnd: HWND) -> &'static str {
+    unsafe {
+        let is_fg = || GetForegroundWindow() == hwnd;
+        if SetForegroundWindow(hwnd).as_bool() && is_fg() {
+            return "direct";
+        }
+        // 系统只允许"最后一次输入来自本进程"的程序抢前台。热键来自低级钩子时本进程不满足，
+        // 自己补发一个无效按键（和钩子里防开始菜单的是同一个）再试
+        crate::hotkey::send_noop_key();
+        if SetForegroundWindow(hwnd).as_bool() && is_fg() {
+            return "noop-input";
+        }
+        // 最后的办法：临时挂到前台线程的输入队列上。对方线程卡死时可能连带我们，所以只作后备
+        let fg = GetForegroundWindow();
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(me, fg_tid, false);
+        }
+        if is_fg() { "attach" } else { "FAILED" }
+    }
+}
+
+fn contains(r: RECT, (x, y): (i32, i32)) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn offset(r: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+fn intersect(a: RECT, b: RECT) -> Option<RECT> {
+    let r = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
@@ -508,5 +722,35 @@ unsafe extern "system" fn overlay_proc(
     match r {
         Some(Some(r)) => r,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn intersect_rects() {
+        // 选区跨过两块屏幕的分界
+        let sel = rc(3000, 100, 3500, 300);
+        assert_eq!(
+            intersect(sel, rc(0, 0, 3200, 2000)),
+            Some(rc(3000, 100, 3200, 300))
+        );
+        assert_eq!(
+            intersect(sel, rc(3200, 0, 5760, 1440)),
+            Some(rc(3200, 100, 3500, 300))
+        );
+        // 只挨着边、没有重叠
+        assert_eq!(intersect(rc(0, 0, 10, 10), rc(10, 0, 20, 10)), None);
     }
 }

@@ -73,7 +73,7 @@ MiniTranslate 里的 `ocr-layout.mjs` 负责合并段落、补行首行尾漏字
 1. 原生 ONNX Runtime 跑 PP-OCRv5 的速度，以及和 Windows 自带 OCR 的速度、准确率对比（用 MiniTranslate 的四张测试图）
 2. Bergamot 原生版的速度、内存和译文质量，和 Google 对比
 3. 查 Bergamot 模型、混元模型、PP-OCR 的许可证
-4. 多显示器、每块屏幕缩放比例不同时的处理
+4. ~~多显示器、每块屏幕缩放比例不同时的处理~~ 已做（2026-12-15），做法见 docs/ARCHITECTURE.md 的"多显示器"。两块显卡、HDR 还没在真机上验证
 5. Present 偶尔要等约 20ms，可以试试可等待交换链或 DirectComposition
 
 ## 原型代码说明
