@@ -20,6 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Interface, PCSTR, PCWSTR, Result, s, w};
@@ -27,7 +30,7 @@ use windows::core::{Error, Interface, PCSTR, PCWSTR, Result, s, w};
 use crate::board::Board;
 use crate::capture::{self, Capture, Image};
 use crate::gfx::Gfx;
-use crate::toolbar::{Toolbar, ToolbarCmd, TranslateState};
+use crate::toolbar::{Tool, Toolbar, ToolbarCmd, TranslateState};
 use crate::worker::{Outcome, Paragraph};
 
 const CLASS: PCWSTR = w!("TransLay.Overlay");
@@ -392,25 +395,25 @@ impl Overlay {
                     self.render();
                 }
             }
-            WM_KEYDOWN => {
-                if key_repeat(lparam) {
-                    return Some(LRESULT(0));
-                }
-                let vk = VIRTUAL_KEY(wparam.0 as u16);
-                let ctrl = key_down(VK_CONTROL);
-                let shift = key_down(VK_SHIFT);
-                match vk {
-                    VK_ESCAPE => self.hide(),
-                    VK_RETURN => self.copy_image(),
-                    VK_T if !ctrl => {
-                        if matches!(self.phase, Phase::Idle | Phase::Failed) {
-                            self.translate();
-                        }
+            WM_KEYDOWN => self.on_key(wparam, lparam),
+            WM_CHAR => {
+                if self.board.is_editing()
+                    && let Some(ch) = char::from_u32(wparam.0 as u32)
+                {
+                    match ch {
+                        '\r' => self.board.insert_char('\n'),
+                        '\u{8}' => self.board.backspace(),
+                        ch if !ch.is_control() => self.board.insert_char(ch),
+                        _ => {}
                     }
-                    VK_C if ctrl && shift => self.copy_text(),
-                    VK_C if ctrl => self.copy_image(),
-                    VK_S if ctrl => self.begin_save(),
-                    _ => {}
+                    self.toolbar.set_can_undo(self.board.can_undo());
+                }
+            }
+            WM_IME_STARTCOMPOSITION => {
+                if self.board.is_editing() {
+                    place_ime(hwnd, self.board.ime_point(hwnd));
+                } else {
+                    return None;
                 }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
@@ -432,9 +435,159 @@ impl Overlay {
             ToolbarCmd::CopyText => self.copy_text(),
             ToolbarCmd::Save => self.begin_save(),
             ToolbarCmd::Close => self.hide(),
-            // 绘图工具和撤销的样子由按钮栏自己切换，功能在 0010。
-            ToolbarCmd::Tool(_) | ToolbarCmd::Undo => {}
+            ToolbarCmd::Tool(_) => self.apply_tool(),
+            ToolbarCmd::Undo => {
+                self.board.undo();
+                self.toolbar.set_can_undo(self.board.can_undo());
+            }
+            ToolbarCmd::Width(_) | ToolbarCmd::Color(_) => {
+                self.board.set_style(
+                    self.toolbar.color(),
+                    self.toolbar.width_level(),
+                    self.sel_scale(),
+                );
+            }
         }
+    }
+
+    /// 画布上的鼠标、光标和文字光标闪烁。返回 true 表示已经设置了光标。
+    pub(crate) fn on_board_msg(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        _wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> bool {
+        if !self.board.is_hwnd(hwnd) {
+            return false;
+        }
+        if msg == WM_SETCURSOR {
+            return self.board.apply_cursor();
+        }
+        match msg {
+            WM_TIMER => self.board.blink(),
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED => {
+                self.board.handle_mouse(msg, lparam);
+            }
+            _ => return false,
+        }
+        self.toolbar.set_can_undo(self.board.can_undo());
+        false
+    }
+
+    /// 没选绘图工具时，画布上的双击才复制。
+    pub(crate) fn board_plain_double_click(&self, hwnd: HWND) -> bool {
+        self.board.is_hwnd(hwnd) && self.board.tool().is_none()
+    }
+
+    fn on_key(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        let vk = VIRTUAL_KEY(wparam.0 as u16);
+        let ctrl = key_down(VK_CONTROL);
+        if self.board.is_editing() {
+            match vk {
+                VK_ESCAPE => self.board.cancel_text(),
+                VK_RETURN if ctrl => self.board.commit_text(),
+                VK_Z if ctrl => self.board.undo(),
+                _ => {}
+            }
+            self.toolbar.set_can_undo(self.board.can_undo());
+            return;
+        }
+        if key_repeat(lparam) {
+            return;
+        }
+        let alt = key_down(VK_MENU);
+        if !ctrl
+            && !alt
+            && let Some(tool) = tool_key(vk)
+        {
+            self.toolbar.toggle_tool(tool);
+            self.apply_tool();
+            return;
+        }
+        if ctrl && vk == VK_Z {
+            self.board.undo();
+            self.toolbar.set_can_undo(self.board.can_undo());
+            return;
+        }
+        let shift = key_down(VK_SHIFT);
+        match vk {
+            VK_ESCAPE => self.hide(),
+            VK_RETURN => self.copy_image(),
+            VK_T if !ctrl => {
+                if matches!(self.phase, Phase::Idle | Phase::Failed) {
+                    self.translate();
+                }
+            }
+            VK_C if ctrl && shift => self.copy_text(),
+            VK_C if ctrl => self.copy_image(),
+            VK_S if ctrl => self.begin_save(),
+            _ => {}
+        }
+    }
+
+    /// 按钮栏上的工具和快捷键都走到这里。选中时把画布打开并锁住选区。
+    fn apply_tool(&mut self) {
+        let tool = self.toolbar.tool();
+        let color = self.toolbar.color();
+        let level = self.toolbar.width_level();
+        let scale = self.sel_scale();
+        self.board.set_tool(tool, color, level, scale);
+        if tool.is_some() {
+            self.ensure_board();
+        } else if self.translated.is_none() && !self.board.has_shapes() {
+            self.board.hide();
+        }
+        self.toolbar.set_can_undo(self.board.can_undo());
+        if self.board.is_visible() {
+            self.toolbar.raise();
+        }
+    }
+
+    fn ensure_board(&mut self) {
+        if self.board.is_visible() {
+            return;
+        }
+        let Sel::Done(rect) = self.sel else {
+            return;
+        };
+        let image = match self.image_for_board(rect) {
+            Ok(image) => image,
+            Err(e) => {
+                eprintln!("[overlay] board image failed: {e}");
+                return;
+            }
+        };
+        self.board.show(rect, image);
+        self.toolbar.raise();
+    }
+
+    fn image_for_board(&self, rect: RECT) -> Result<Image> {
+        match self.phase {
+            Phase::Done { original: true } => {
+                if let Some(orig) = &self.original {
+                    return Ok(dup_image(orig));
+                }
+            }
+            Phase::Done { original: false } => {
+                if let Some((image, _)) = &self.translated {
+                    return Ok(dup_image(image));
+                }
+            }
+            _ => {}
+        }
+        if let Some(orig) = &self.original {
+            return Ok(dup_image(orig));
+        }
+        self.read(rect)
+    }
+
+    fn sel_scale(&self) -> f32 {
+        let Sel::Done(rect) = self.sel else {
+            return 1.0;
+        };
+        let dpi = self.dpi_for(rect);
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 
     /// 画布上的双击，和回车一样：复制当前画面然后收起。
@@ -947,6 +1100,39 @@ fn joined_text(paragraphs: &[Paragraph]) -> String {
         .map(|p| p.target.as_deref().unwrap_or(p.source.as_str()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+const VK_Z: VIRTUAL_KEY = VIRTUAL_KEY(b'Z' as u16);
+
+fn tool_key(vk: VIRTUAL_KEY) -> Option<Tool> {
+    Some(match vk.0 {
+        0x52 => Tool::Rect,
+        0x45 => Tool::Ellipse,
+        0x41 => Tool::Arrow,
+        0x50 => Tool::Pen,
+        0x4D => Tool::Mosaic,
+        0x58 => Tool::Text,
+        _ => return None,
+    })
+}
+
+fn place_ime(hwnd: HWND, pt: Option<POINT>) {
+    let Some(pt) = pt else {
+        return;
+    };
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.0.is_null() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: pt,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
 }
 
 fn key_down(vk: VIRTUAL_KEY) -> bool {

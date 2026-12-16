@@ -217,6 +217,28 @@ impl App {
         self.flush_save();
     }
 
+    pub(crate) fn on_board_double_click(&mut self, hwnd: HWND) {
+        let copy = self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.board_plain_double_click(hwnd));
+        if copy {
+            self.on_board_copy();
+        }
+    }
+
+    pub(crate) fn on_board_msg(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> bool {
+        self.overlay
+            .as_mut()
+            .is_some_and(|overlay| overlay.on_board_msg(hwnd, msg, wparam, lparam))
+    }
+
     pub(crate) fn paint_board(&mut self, hwnd: HWND) -> bool {
         self.overlay
             .as_mut()

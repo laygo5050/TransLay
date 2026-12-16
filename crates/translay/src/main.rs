@@ -3,6 +3,7 @@
 
 //! TransLay：Windows 截图翻译工具。架构见 docs/ARCHITECTURE.md。
 
+mod annot;
 mod app;
 mod board;
 mod capture;

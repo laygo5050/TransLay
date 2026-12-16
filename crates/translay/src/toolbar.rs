@@ -2,6 +2,7 @@
 //!
 //! 窗口在遮罩创建时建好。弹出遮罩时不建窗口、不建字体、不建渲染目标；字体在第一次排版时才建。
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::*;
@@ -18,6 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::annot::{DEFAULT_COLOR, DEFAULT_LEVEL};
 use crate::gfx::{self, Canvas, Gfx, UI_FONT, Vector2};
 
 const CLASS: PCWSTR = w!("TransLay.Toolbar");
@@ -40,6 +42,21 @@ const LABEL_PAD: i32 = 10;
 const ICON_TEXT_GAP: i32 = 4;
 /// 和选区之间的间距，DIP。阴影可以压进这段空白。
 const SEL_GAP: i32 = 6;
+/// 属性条和按钮栏之间的间距，DIP。
+const PROP_GAP: i32 = 6;
+const PROP_BTN: i32 = 28;
+const SWATCH: i32 = 18;
+const SWATCH_GAP: i32 = 8;
+const DOT_D: [f32; 3] = [4.0, 7.0, 10.0];
+const RING: f32 = 2.0;
+const RING_BLUE: u32 = 0x0A64D8;
+const COLORS: [u32; 8] = [
+    0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x212121, 0xFFFFFF,
+];
+
+thread_local! {
+    static STYLE_PREFS: Cell<(u8, u32)> = const { Cell::new((DEFAULT_LEVEL, DEFAULT_COLOR)) };
+}
 
 const TIMER_TIP: usize = 1;
 const TIMER_SPIN: usize = 2;
@@ -60,6 +77,9 @@ pub enum Tool {
 pub enum ToolbarCmd {
     Tool(Tool),
     Undo,
+    /// 0、1、2 三档。
+    Width(u8),
+    Color(u32),
     Translate,
     CopyText,
     Save,
@@ -86,15 +106,24 @@ enum Item {
     Copy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Item(Item),
+    Width(u8),
+    Color(u32),
+}
+
 struct View {
     translate: TranslateState,
     tool: Option<Tool>,
-    undo_on: bool,
-    hover: Option<Item>,
-    pressed: Option<Item>,
+    can_undo: bool,
+    hover: Option<Target>,
+    pressed: Option<Target>,
     /// 转圈的起始角，度。
     spin: f32,
     icon_family: String,
+    color: u32,
+    width_level: u8,
 }
 
 #[derive(Clone)]
@@ -105,12 +134,22 @@ struct BarButton {
     tip: String,
 }
 
+#[derive(Clone, Copy)]
+struct PropSwatch {
+    rect: RECT,
+    color: u32,
+}
+
 struct Geom {
     window: (i32, i32),
     /// 不含阴影的栏，窗口坐标。阴影在这之外，不接收鼠标。
     bar: RECT,
     buttons: Vec<BarButton>,
     seps: Vec<RECT>,
+    props: Option<RECT>,
+    dots: Vec<RECT>,
+    swatches: Vec<PropSwatch>,
+    prop_seps: Vec<RECT>,
 }
 
 struct State {
@@ -119,10 +158,16 @@ struct State {
     icon_family: String,
     translate: TranslateState,
     tool: Option<Tool>,
-    undo_on: bool,
-    hover: Option<Item>,
-    pressed: Option<Item>,
+    can_undo: bool,
+    hover: Option<Target>,
+    pressed: Option<Target>,
     spin: f32,
+    color: u32,
+    width_level: u8,
+    props: Option<RECT>,
+    dots: Vec<RECT>,
+    swatches: Vec<PropSwatch>,
+    prop_seps: Vec<RECT>,
     tracking: bool,
     visible: bool,
     sel: RECT,
@@ -193,16 +238,23 @@ impl Toolbar {
                 return Err(e);
             }
         };
+        let (width_level, color) = STYLE_PREFS.with(|prefs| prefs.get());
         let state = Box::new(State {
             icon_family: pick_icon_family(&gfx),
             gfx,
             dpi: 96,
             translate: TranslateState::Idle,
             tool: None,
-            undo_on: false,
+            can_undo: false,
             hover: None,
             pressed: None,
             spin: 0.0,
+            color,
+            width_level,
+            props: None,
+            dots: Vec::new(),
+            swatches: Vec::new(),
+            prop_seps: Vec::new(),
             tracking: false,
             visible: false,
             sel: RECT::default(),
@@ -233,7 +285,7 @@ impl Toolbar {
             state.hover = None;
             state.pressed = None;
             state.tool = None;
-            state.undo_on = false;
+            state.can_undo = false;
             state.spin = 0.0;
             state.tracking = false;
             state.visible = true;
@@ -306,6 +358,55 @@ impl Toolbar {
             }
         }
     }
+
+    pub fn tool(&self) -> Option<Tool> {
+        state(self.hwnd).and_then(|s| s.tool)
+    }
+
+    pub fn color(&self) -> u32 {
+        state(self.hwnd).map(|s| s.color).unwrap_or(DEFAULT_COLOR)
+    }
+
+    pub fn width_level(&self) -> u8 {
+        state(self.hwnd)
+            .map(|s| s.width_level)
+            .unwrap_or(DEFAULT_LEVEL)
+    }
+
+    /// 再点同一个工具就是取消。快捷键和按钮共用。
+    pub fn toggle_tool(&mut self, tool: Tool) {
+        let hwnd = self.hwnd;
+        if let Some(state) = state_mut(hwnd) {
+            state.tool = if state.tool == Some(tool) {
+                None
+            } else {
+                Some(tool)
+            };
+            state.hover = None;
+            state.pressed = None;
+        }
+        hide_tip(hwnd);
+        if state(hwnd).is_some_and(|s| s.visible) {
+            reposition(hwnd);
+        }
+    }
+
+    pub fn set_can_undo(&mut self, on: bool) {
+        let hwnd = self.hwnd;
+        let visible = {
+            let Some(state) = state_mut(hwnd) else {
+                return;
+            };
+            if state.can_undo == on {
+                return;
+            }
+            state.can_undo = on;
+            state.visible
+        };
+        if visible {
+            redraw(hwnd);
+        }
+    }
 }
 
 impl Drop for Toolbar {
@@ -335,11 +436,13 @@ fn snapshot(state: &State) -> View {
     View {
         translate: state.translate.clone(),
         tool: state.tool,
-        undo_on: state.undo_on,
+        can_undo: state.can_undo,
         hover: state.hover,
         pressed: state.pressed,
         spin: state.spin,
         icon_family: state.icon_family.clone(),
+        color: state.color,
+        width_level: state.width_level,
     }
 }
 
@@ -356,20 +459,32 @@ fn reposition(hwnd: HWND) {
             state.screen,
         )
     };
-    let geom = match layout_bar(&gfx, &view, dpi) {
+    let draft = match layout_bar(&gfx, &view, dpi, false) {
         Ok(geom) => geom,
         Err(e) => {
             eprintln!("[toolbar] layout failed: {e}");
             return;
         }
     };
-    let margin = px(SHADOW, dpi);
     let bar_size = (
-        geom.bar.right - geom.bar.left,
-        geom.bar.bottom - geom.bar.top,
+        draft.bar.right - draft.bar.left,
+        draft.bar.bottom - draft.bar.top,
     );
     let (x, y) = place(sel, screen, bar_size, px(SEL_GAP, dpi));
-    let origin = (x - margin, y - margin);
+    // 按钮栏整条都在选区上方时，属性条再放到按钮栏上方。
+    let above = view.tool.is_some() && i64::from(y) + i64::from(bar_size.1) <= i64::from(sel.top);
+    let geom = if above {
+        match layout_bar(&gfx, &view, dpi, true) {
+            Ok(geom) => geom,
+            Err(e) => {
+                eprintln!("[toolbar] layout failed: {e}");
+                return;
+            }
+        }
+    } else {
+        draft
+    };
+    let origin = (x - geom.bar.left, y - geom.bar.top);
     let canvas = match paint_bar(&gfx, &view, dpi, &geom) {
         Ok(canvas) => canvas,
         Err(e) => {
@@ -381,6 +496,10 @@ fn reposition(hwnd: HWND) {
         state.origin = origin;
         state.bar = geom.bar;
         state.buttons = geom.buttons;
+        state.props = geom.props;
+        state.dots = geom.dots;
+        state.swatches = geom.swatches;
+        state.prop_seps = geom.prop_seps;
     }
     if let Err(e) = blit(hwnd, origin, &canvas) {
         eprintln!("[toolbar] blit failed: {e}");
@@ -392,30 +511,32 @@ fn reposition(hwnd: HWND) {
 }
 
 fn redraw(hwnd: HWND) {
-    let (gfx, view, dpi, origin, bar, buttons, seps) = {
+    let (gfx, view, dpi, origin, geom) = {
         let Some(state) = state(hwnd) else {
             return;
         };
         if !state.visible {
             return;
         }
+        let seps = seps_from(&state.buttons, state.bar, state.dpi);
         (
             state.gfx.clone(),
             snapshot(state),
             state.dpi,
             state.origin,
-            state.bar,
-            state.buttons.clone(),
-            seps_from(&state.buttons, state.bar, state.dpi),
+            Geom {
+                window: (0, 0),
+                bar: state.bar,
+                buttons: state.buttons.clone(),
+                seps,
+                props: state.props,
+                dots: state.dots.clone(),
+                swatches: state.swatches.clone(),
+                prop_seps: state.prop_seps.clone(),
+            },
         )
     };
     // 悬停、按下、转圈不改变按钮位置，用上次排好的矩形。
-    let geom = Geom {
-        window: (0, 0),
-        bar,
-        buttons,
-        seps,
-    };
     // 窗口大小以画布为准，这里用栏的外框加阴影推回来。
     let canvas = match paint_bar(&gfx, &view, dpi, &geom) {
         Ok(canvas) => canvas,
@@ -522,7 +643,7 @@ fn show_tip(hwnd: HWND) {
         let Some(state) = state(hwnd) else {
             return;
         };
-        let Some(item) = state.hover else {
+        let Some(Target::Item(item)) = state.hover else {
             return;
         };
         let Some(button) = state.buttons.iter().find(|b| b.item == item) else {
@@ -591,7 +712,7 @@ fn arm_tip(hwnd: HWND) {
     }
 }
 
-/// 不透明度。禁用的图标和文字用 40%。本任务没有禁用的按钮，画的时候传 false。
+/// 不透明度。没有可撤销的标注时，撤销按钮用 40%。
 fn content_alpha(disabled: bool) -> f32 {
     if disabled { 0.4 } else { 1.0 }
 }
@@ -734,7 +855,87 @@ fn text_width(gfx: &Gfx, format: &IDWriteTextFormat, text: &str) -> Result<f32> 
     Ok(gfx::metrics(&layout).width)
 }
 
-fn layout_bar(gfx: &Gfx, view: &View, dpi: u32) -> Result<Geom> {
+fn shift_rect(r: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+struct PropsParts {
+    size: (i32, i32),
+    dots: Vec<RECT>,
+    swatches: Vec<PropSwatch>,
+    seps: Vec<RECT>,
+}
+
+/// 属性条内容，坐标相对白底左上角。没有选中工具时不出现。马赛克不放色块。
+fn layout_props(view: &View, dpi: u32) -> Option<PropsParts> {
+    let tool = view.tool?;
+    let pad = px(PAD, dpi);
+    let gap = px(GAP, dpi);
+    let btn = px(PROP_BTN, dpi).max(1);
+    let h = (pad * 2 + btn).max(1);
+    let mut x = pad;
+    let mut dots = Vec::new();
+    for level in 0..3 {
+        dots.push(RECT {
+            left: x,
+            top: pad,
+            right: x + btn,
+            bottom: pad + btn,
+        });
+        x += btn;
+        if level + 1 != 3 {
+            x += gap;
+        }
+    }
+    let mut seps = Vec::new();
+    let mut swatches = Vec::new();
+    if tool != Tool::Mosaic {
+        let sep_slot = px(SEP_PAD, dpi) * 2 + px(SEP_W, dpi).max(1);
+        let line_w = px(SEP_W, dpi).max(1);
+        let line_h = px(SEP_H, dpi);
+        let sx = x + (sep_slot - line_w) / 2;
+        let sy = (h - line_h) / 2;
+        seps.push(RECT {
+            left: sx,
+            top: sy,
+            right: sx + line_w,
+            bottom: sy + line_h,
+        });
+        x += sep_slot;
+        let sw = px(SWATCH, dpi).max(1);
+        let sw_gap = px(SWATCH_GAP, dpi);
+        let sy = (h - sw) / 2;
+        for (i, &color) in COLORS.iter().enumerate() {
+            if i > 0 {
+                x += sw_gap;
+            }
+            swatches.push(PropSwatch {
+                rect: RECT {
+                    left: x,
+                    top: sy,
+                    right: x + sw,
+                    bottom: sy + sw,
+                },
+                color,
+            });
+            x += sw;
+        }
+    }
+    x += pad;
+    Some(PropsParts {
+        size: (x.max(1), h),
+        dots,
+        swatches,
+        seps,
+    })
+}
+
+fn layout_bar(gfx: &Gfx, view: &View, dpi: u32, props_above: bool) -> Result<Geom> {
     let faces = faces(gfx, view, dpi)?;
     let margin = px(SHADOW, dpi);
     let pad = px(PAD, dpi);
@@ -780,20 +981,73 @@ fn layout_bar(gfx: &Gfx, view: &View, dpi: u32) -> Result<Geom> {
         }
     }
     x += pad;
-    let window_w = (x + margin).max(1);
-    let window_h = (bar_h + margin * 2).max(1);
-    let bar = RECT {
+    let bar_w = x - margin;
+    let mut bar = RECT {
         left: margin,
         top: margin,
-        right: window_w - margin,
+        right: margin + bar_w,
         bottom: margin + bar_h,
     };
+    let mut props_bar = None;
+    let mut dots = Vec::new();
+    let mut swatches = Vec::new();
+    let mut prop_seps = Vec::new();
+    if let Some(props) = layout_props(view, dpi) {
+        let gap = px(PROP_GAP, dpi);
+        if props_above {
+            let dy = props.size.1 + gap;
+            for button in &mut buttons {
+                button.rect = shift_rect(button.rect, 0, dy);
+            }
+            bar.top += dy;
+            bar.bottom += dy;
+        }
+        let origin = if props_above {
+            (margin, margin)
+        } else {
+            (margin, bar.bottom + gap)
+        };
+        props_bar = Some(RECT {
+            left: origin.0,
+            top: origin.1,
+            right: origin.0 + props.size.0,
+            bottom: origin.1 + props.size.1,
+        });
+        dots = props
+            .dots
+            .into_iter()
+            .map(|r| shift_rect(r, origin.0, origin.1))
+            .collect();
+        swatches = props
+            .swatches
+            .into_iter()
+            .map(|s| PropSwatch {
+                rect: shift_rect(s.rect, origin.0, origin.1),
+                color: s.color,
+            })
+            .collect();
+        prop_seps = props
+            .seps
+            .into_iter()
+            .map(|r| shift_rect(r, origin.0, origin.1))
+            .collect();
+    }
     let seps = seps_from(&buttons, bar, dpi);
+    let mut right = bar.right;
+    let mut bottom = bar.bottom;
+    if let Some(props) = props_bar {
+        right = right.max(props.right);
+        bottom = bottom.max(props.bottom);
+    }
     Ok(Geom {
-        window: (window_w, window_h),
+        window: ((right + margin).max(1), (bottom + margin).max(1)),
         bar,
         buttons,
         seps,
+        props: props_bar,
+        dots,
+        swatches,
+        prop_seps,
     })
 }
 
@@ -802,10 +1056,13 @@ fn paint_bar(gfx: &Gfx, view: &View, dpi: u32, geom: &Geom) -> Result<Canvas> {
         geom.window
     } else {
         let margin = px(SHADOW, dpi);
-        (
-            (geom.bar.right + margin).max(1),
-            (geom.bar.bottom + margin).max(1),
-        )
+        let mut right = geom.bar.right;
+        let mut bottom = geom.bar.bottom;
+        if let Some(props) = geom.props {
+            right = right.max(props.right);
+            bottom = bottom.max(props.bottom);
+        }
+        ((right + margin).max(1), (bottom + margin).max(1))
     };
     let canvas = Canvas::new(gfx, w, h, true)?;
     let faces = faces(gfx, view, dpi)?;
@@ -819,19 +1076,28 @@ fn paint_bar(gfx: &Gfx, view: &View, dpi: u32, geom: &Geom) -> Result<Canvas> {
         }));
     }
     draw_shadow(&canvas, geom.bar, dpi)?;
+    if let Some(props) = geom.props {
+        draw_shadow(&canvas, props, dpi)?;
+    }
     draw_bar(&canvas, geom.bar, dpi)?;
+    if let Some(props) = geom.props {
+        draw_bar(&canvas, props, dpi)?;
+    }
     for button in &geom.buttons {
         draw_button(gfx, &canvas, &faces, view, button, dpi)?;
     }
     draw_seps(&canvas, &geom.seps)?;
+    draw_seps(&canvas, &geom.prop_seps)?;
+    draw_widths(&canvas, view, dpi, &geom.dots)?;
+    draw_swatches(&canvas, view, dpi, &geom.swatches)?;
     unsafe { canvas.rt.EndDraw(None, None)? };
     Ok(canvas)
 }
 
 /// 脱离窗口画一整条栏，给测试看效果。大小由状态和 DPI 决定。
 #[cfg(test)]
-fn render(gfx: &Gfx, view: &View, dpi: u32) -> Result<Canvas> {
-    let geom = layout_bar(gfx, view, dpi)?;
+fn render(gfx: &Gfx, view: &View, dpi: u32, props_above: bool) -> Result<Canvas> {
+    let geom = layout_bar(gfx, view, dpi, props_above)?;
     paint_bar(gfx, view, dpi, &geom)
 }
 
@@ -902,18 +1168,138 @@ fn draw_seps(canvas: &Canvas, seps: &[RECT]) -> Result<()> {
     Ok(())
 }
 
+fn draw_widths(canvas: &Canvas, view: &View, dpi: u32, dots: &[RECT]) -> Result<()> {
+    for (i, rect) in dots.iter().enumerate() {
+        let level = i as u8;
+        let hot = view.hover == Some(Target::Width(level));
+        let down = hot && view.pressed == Some(Target::Width(level));
+        if down || hot {
+            let bg = canvas.brush(gfx::hex(0x000000, if down { 0.10 } else { 0.06 }))?;
+            let r = gfx::rect_f(
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+            );
+            unsafe {
+                canvas
+                    .rt
+                    .FillRoundedRectangle(&gfx::rounded(r, pxf(BTN_RADIUS, dpi)), &bg);
+            }
+        }
+        let d = pxf(DOT_D[i], dpi);
+        let fill_rgb = if view.tool == Some(Tool::Mosaic) {
+            0x1F1F1F
+        } else {
+            view.color
+        };
+        let fill = canvas.brush(gfx::hex(fill_rgb, 1.0))?;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: (rect.left + rect.right) as f32 / 2.0,
+                Y: (rect.top + rect.bottom) as f32 / 2.0,
+            },
+            radiusX: d / 2.0,
+            radiusY: d / 2.0,
+        };
+        unsafe {
+            canvas.rt.FillEllipse(&ellipse, &fill);
+        }
+        if fill_rgb == 0xFFFFFF {
+            let edge = canvas.brush(gfx::hex(0xD0D0D0, 1.0))?;
+            unsafe {
+                canvas.rt.DrawEllipse(&ellipse, &edge, 1.0, None);
+            }
+        }
+        if level == view.width_level {
+            let ring_w = pxf(RING, dpi);
+            let ring = canvas.brush(gfx::hex(RING_BLUE, 1.0))?;
+            let outer = D2D1_ELLIPSE {
+                point: ellipse.point,
+                radiusX: ellipse.radiusX + ring_w / 2.0,
+                radiusY: ellipse.radiusY + ring_w / 2.0,
+            };
+            unsafe {
+                canvas.rt.DrawEllipse(&outer, &ring, ring_w, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn draw_swatches(canvas: &Canvas, view: &View, dpi: u32, swatches: &[PropSwatch]) -> Result<()> {
+    let radius = pxf(4.0, dpi);
+    for swatch in swatches {
+        let r = swatch.rect;
+        let rect = gfx::rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        let fill = canvas.brush(gfx::hex(swatch.color, 1.0))?;
+        unsafe {
+            canvas
+                .rt
+                .FillRoundedRectangle(&gfx::rounded(rect, radius), &fill);
+        }
+        if swatch.color == 0xFFFFFF {
+            let border = canvas.brush(gfx::hex(0xD0D0D0, 1.0))?;
+            let inset = gfx::rect_f(
+                rect.left + 0.5,
+                rect.top + 0.5,
+                rect.right - 0.5,
+                rect.bottom - 0.5,
+            );
+            unsafe {
+                canvas.rt.DrawRoundedRectangle(
+                    &gfx::rounded(inset, (radius - 0.5).max(0.0)),
+                    &border,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        if view.color == swatch.color {
+            let ring_rgb = if swatch.color == 0xFFFFFF || swatch.color == 0xFDD835 {
+                RING_BLUE
+            } else {
+                swatch.color
+            };
+            let ring_w = pxf(RING, dpi);
+            let ring = canvas.brush(gfx::hex(ring_rgb, 1.0))?;
+            let outer = gfx::rect_f(
+                rect.left - ring_w / 2.0,
+                rect.top - ring_w / 2.0,
+                rect.right + ring_w / 2.0,
+                rect.bottom + ring_w / 2.0,
+            );
+            unsafe {
+                canvas.rt.DrawRoundedRectangle(
+                    &gfx::rounded(outer, radius + ring_w / 2.0),
+                    &ring,
+                    ring_w,
+                    None,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_selected(view: &View, item: Item) -> bool {
     match item {
         Item::Tool(tool) => view.tool == Some(tool),
-        Item::Undo => view.undo_on,
         Item::Translate => matches!(view.translate, TranslateState::Done { .. }),
         _ => false,
     }
 }
 
+fn item_disabled(view: &View, item: Item) -> bool {
+    item == Item::Undo && !view.can_undo
+}
+
 fn button_bg(view: &View, item: Item) -> Option<D2D1_COLOR_F> {
-    let down = view.pressed == Some(item) && view.hover == Some(item);
-    let over = view.hover == Some(item);
+    if item_disabled(view, item) {
+        return None;
+    }
+    let down = view.pressed == Some(Target::Item(item)) && view.hover == Some(Target::Item(item));
+    let over = view.hover == Some(Target::Item(item));
     if item == Item::Copy {
         return Some(if down {
             gfx::hex(0x0A51AD, 1.0)
@@ -941,7 +1327,7 @@ fn button_bg(view: &View, item: Item) -> Option<D2D1_COLOR_F> {
 }
 
 fn content_color(view: &View, item: Item) -> D2D1_COLOR_F {
-    let alpha = content_alpha(false);
+    let alpha = content_alpha(item_disabled(view, item));
     let color = if item == Item::Copy {
         gfx::hex(0xFFFFFF, 1.0)
     } else if item == Item::Translate && matches!(view.translate, TranslateState::Failed(_)) {
@@ -1217,9 +1603,28 @@ fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
     }
 }
 
-fn hit_item(buttons: &[BarButton], x: i32, y: i32) -> Option<Item> {
+fn hit_target(
+    buttons: &[BarButton],
+    dots: &[RECT],
+    swatches: &[PropSwatch],
+    x: i32,
+    y: i32,
+) -> Option<Target> {
     let rects: Vec<RECT> = buttons.iter().map(|b| b.rect).collect();
-    hit(&rects, x, y).map(|i| buttons[i].item)
+    if let Some(i) = hit(&rects, x, y) {
+        return Some(Target::Item(buttons[i].item));
+    }
+    for (i, rect) in dots.iter().enumerate() {
+        if in_bar(*rect, x, y) {
+            return Some(Target::Width(i as u8));
+        }
+    }
+    for swatch in swatches {
+        if in_bar(swatch.rect, x, y) {
+            return Some(Target::Color(swatch.color));
+        }
+    }
+    None
 }
 
 fn in_bar(bar: RECT, x: i32, y: i32) -> bool {
@@ -1246,7 +1651,7 @@ fn on_move(hwnd: HWND, lparam: LPARAM) {
             return;
         };
         let need_track = !state.tracking;
-        let hover = hit_item(&state.buttons, x, y);
+        let hover = hit_target(&state.buttons, &state.dots, &state.swatches, x, y);
         let changed = state.hover != hover;
         if changed {
             state.hover = hover;
@@ -1258,7 +1663,7 @@ fn on_move(hwnd: HWND, lparam: LPARAM) {
     }
     if changed {
         hide_tip(hwnd);
-        if state(hwnd).is_some_and(|s| s.hover.is_some()) {
+        if state(hwnd).is_some_and(|s| matches!(s.hover, Some(Target::Item(_)))) {
             arm_tip(hwnd);
         }
         redraw(hwnd);
@@ -1283,9 +1688,14 @@ fn on_leave(hwnd: HWND) {
 fn on_down(hwnd: HWND, lparam: LPARAM) {
     let (x, y) = lparam_pt(lparam);
     hide_tip(hwnd);
-    let pressed = state(hwnd).and_then(|s| hit_item(&s.buttons, x, y));
-    let ignore = pressed == Some(Item::Translate)
-        && state(hwnd).is_some_and(|s| matches!(s.translate, TranslateState::Busy));
+    let pressed = state(hwnd).and_then(|s| hit_target(&s.buttons, &s.dots, &s.swatches, x, y));
+    let ignore = match pressed {
+        Some(Target::Item(Item::Translate)) => {
+            state(hwnd).is_some_and(|s| matches!(s.translate, TranslateState::Busy))
+        }
+        Some(Target::Item(Item::Undo)) => state(hwnd).is_some_and(|s| !s.can_undo),
+        _ => false,
+    };
     if let Some(state) = state_mut(hwnd) {
         state.pressed = if ignore { None } else { pressed };
     }
@@ -1304,49 +1714,69 @@ fn on_up(hwnd: HWND, lparam: LPARAM) {
         let Some(state) = state_mut(hwnd) else {
             return;
         };
-        let up = hit_item(&state.buttons, x, y);
+        let up = hit_target(&state.buttons, &state.dots, &state.swatches, x, y);
         let pressed = state.pressed;
         state.pressed = None;
         match (pressed, up) {
-            (Some(item), Some(hit)) if item == hit => Some(item),
+            (Some(hit), Some(up)) if hit == up => Some(hit),
             _ => None,
         }
     };
     unsafe {
         let _ = ReleaseCapture();
     }
-    let Some(item) = cmd else {
+    let Some(target) = cmd else {
         redraw(hwnd);
         return;
     };
-    if item == Item::Translate
+    if matches!(target, Target::Item(Item::Translate))
         && state(hwnd).is_some_and(|s| matches!(s.translate, TranslateState::Busy))
     {
         redraw(hwnd);
         return;
     }
+    if matches!(target, Target::Item(Item::Undo)) && state(hwnd).is_some_and(|s| !s.can_undo) {
+        redraw(hwnd);
+        return;
+    }
+    let relayout = matches!(target, Target::Item(Item::Tool(_)));
     if let Some(state) = state_mut(hwnd) {
-        match item {
-            Item::Tool(tool) => {
+        match target {
+            Target::Item(Item::Tool(tool)) => {
                 state.tool = if state.tool == Some(tool) {
                     None
                 } else {
                     Some(tool)
                 };
             }
-            Item::Undo => state.undo_on = !state.undo_on,
+            Target::Width(level) => {
+                state.width_level = level.min(2);
+                let color = state.color;
+                STYLE_PREFS.with(|prefs| prefs.set((state.width_level, color)));
+            }
+            Target::Color(color) => {
+                state.color = color;
+                let level = state.width_level;
+                STYLE_PREFS.with(|prefs| prefs.set((level, color)));
+            }
             _ => {}
         }
     }
-    redraw(hwnd);
-    let cmd = match item {
-        Item::Tool(tool) => ToolbarCmd::Tool(tool),
-        Item::Undo => ToolbarCmd::Undo,
-        Item::Translate => ToolbarCmd::Translate,
-        Item::CopyText => ToolbarCmd::CopyText,
-        Item::Save => ToolbarCmd::Save,
-        Item::Close => ToolbarCmd::Close,
-        Item::Copy => ToolbarCmd::Copy,
+    if relayout {
+        reposition(hwnd);
+    } else {
+        redraw(hwnd);
+    }
+    let cmd = match target {
+        Target::Item(Item::Tool(tool)) => ToolbarCmd::Tool(tool),
+        Target::Item(Item::Undo) => ToolbarCmd::Undo,
+        Target::Item(Item::Translate) => ToolbarCmd::Translate,
+        Target::Item(Item::CopyText) => ToolbarCmd::CopyText,
+        Target::Item(Item::Save) => ToolbarCmd::Save,
+        Target::Item(Item::Close) => ToolbarCmd::Close,
+        Target::Item(Item::Copy) => ToolbarCmd::Copy,
+        Target::Width(level) => ToolbarCmd::Width(level),
+        Target::Color(color) => ToolbarCmd::Color(color),
     };
     if crate::app::with_app(|app| app.on_toolbar(cmd)).is_none() {
         eprintln!("[toolbar] {cmd:?} dropped, app busy");
@@ -1364,7 +1794,11 @@ fn on_setcursor(hwnd: HWND, lparam: LPARAM) -> bool {
         let Some(state) = state(hwnd) else {
             return false;
         };
-        if hit_item(&state.buttons, x, y).is_none() {
+        let target = hit_target(&state.buttons, &state.dots, &state.swatches, x, y);
+        let Some(target) = target else {
+            return false;
+        };
+        if matches!(target, Target::Item(Item::Undo)) && !state.can_undo {
             return false;
         }
         state.hand
@@ -1378,7 +1812,10 @@ fn on_setcursor(hwnd: HWND, lparam: LPARAM) -> bool {
 fn on_nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let (sx, sy) = lparam_pt(lparam);
     let inside = screen_to_client(hwnd, sx, sy)
-        .and_then(|(x, y)| state(hwnd).map(|s| in_bar(s.bar, x, y)))
+        .and_then(|(x, y)| {
+            state(hwnd)
+                .map(|s| in_bar(s.bar, x, y) || s.props.is_some_and(|props| in_bar(props, x, y)))
+        })
         .unwrap_or(false);
     if inside {
         LRESULT(HTCLIENT as isize)
@@ -1570,11 +2007,13 @@ mod tests {
         View {
             translate: TranslateState::Idle,
             tool: None,
-            undo_on: false,
+            can_undo: false,
             hover: None,
             pressed: None,
             spin: 0.0,
             icon_family: "Segoe Fluent Icons".to_string(),
+            color: DEFAULT_COLOR,
+            width_level: DEFAULT_LEVEL,
         }
     }
 
@@ -1669,7 +2108,7 @@ mod tests {
     #[test]
     fn idle_bar_insets_buttons_past_the_shadow() {
         let gfx = Gfx::new().unwrap();
-        let geom = layout_bar(&gfx, &idle_view(), 96).unwrap();
+        let geom = layout_bar(&gfx, &idle_view(), 96, false).unwrap();
         assert_eq!(geom.buttons.len(), 11);
         assert_eq!(geom.bar.left, SHADOW);
         assert_eq!(geom.buttons[0].rect.left, SHADOW + PAD);
@@ -1686,9 +2125,41 @@ mod tests {
             translate: TranslateState::Done { original: false },
             ..idle_view()
         };
-        let geom = layout_bar(&gfx, &done, 96).unwrap();
+        let geom = layout_bar(&gfx, &done, 96, false).unwrap();
         assert_eq!(geom.buttons.len(), 12);
         assert!(geom.buttons.iter().any(|b| b.item == Item::CopyText));
+    }
+
+    #[test]
+    fn props_bar_aligns_with_the_toolbar_and_skips_colors_for_mosaic() {
+        let gfx = Gfx::new().unwrap();
+        let view = View {
+            tool: Some(Tool::Rect),
+            width_level: 1,
+            color: 0xE53935,
+            ..idle_view()
+        };
+        let below = layout_bar(&gfx, &view, 96, false).unwrap();
+        let props = below.props.unwrap();
+        assert_eq!(props.left, below.bar.left);
+        assert_eq!(props.top - below.bar.bottom, PROP_GAP);
+        assert_eq!(below.dots.len(), 3);
+        assert_eq!(below.swatches.len(), 8);
+        assert!(!is_selected(&view, Item::Undo));
+
+        let above = layout_bar(&gfx, &view, 96, true).unwrap();
+        let props = above.props.unwrap();
+        assert_eq!(props.left, above.bar.left);
+        assert_eq!(above.bar.top - props.bottom, PROP_GAP);
+
+        let mosaic = View {
+            tool: Some(Tool::Mosaic),
+            ..view
+        };
+        let geom = layout_bar(&gfx, &mosaic, 96, false).unwrap();
+        assert_eq!(geom.dots.len(), 3);
+        assert!(geom.swatches.is_empty());
+        assert!(geom.prop_seps.is_empty());
     }
 
     /// 各状态画到 PNG，白底和深色底各一张：cargo test --release toolbar_sheet -- --ignored
@@ -1738,14 +2209,14 @@ mod tests {
             (
                 "hover",
                 View {
-                    hover: Some(Item::Copy),
+                    hover: Some(Target::Item(Item::Copy)),
                     ..idle_view()
                 },
             ),
         ];
         let _ = &mut cases;
         for (name, view) in cases {
-            let canvas = render(&gfx, &view, 96).unwrap();
+            let canvas = render(&gfx, &view, 96, false).unwrap();
             for (suffix, bg) in [("light", [255, 255, 255]), ("dark", [30, 30, 30])] {
                 let pixels = composite(canvas.pixels(), bg);
                 gfx::tests::save_png(
@@ -1755,6 +2226,41 @@ mod tests {
                     &pixels,
                 );
             }
+        }
+    }
+
+    /// 属性条各状态：cargo test --release toolbar_props -- --ignored
+    #[test]
+    #[ignore]
+    fn toolbar_props() {
+        let gfx = Gfx::new().unwrap();
+        let dir = gfx::tests::tmp_dir();
+        let cases = [
+            ("w0", Tool::Rect, 0u8, 0xE53935, false),
+            ("w1", Tool::Arrow, 1, 0xE53935, false),
+            ("w2", Tool::Pen, 2, 0x1E88E5, false),
+            ("white", Tool::Rect, 1, 0xFFFFFF, false),
+            ("yellow", Tool::Ellipse, 1, 0xFDD835, false),
+            ("mosaic", Tool::Mosaic, 1, 0xE53935, false),
+            ("text", Tool::Text, 0, 0x212121, false),
+            ("above", Tool::Rect, 1, 0x43A047, true),
+        ];
+        for (name, tool, level, color, above) in cases {
+            let view = View {
+                tool: Some(tool),
+                width_level: level,
+                color,
+                can_undo: name != "w0",
+                ..idle_view()
+            };
+            let canvas = render(&gfx, &view, 96, above).unwrap();
+            let pixels = composite(canvas.pixels(), [232, 232, 232]);
+            gfx::tests::save_png(
+                &dir.join(format!("toolbar-props-{name}.png")),
+                canvas.width as u32,
+                canvas.height as u32,
+                &pixels,
+            );
         }
     }
 
