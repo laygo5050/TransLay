@@ -1,7 +1,9 @@
 //! 截图遮罩：常驻的置顶窗口 + FLIP_DISCARD 交换链。
 //!
 //! 按热键时抓一帧桌面，用着色器画成变暗的画面再显示窗口；用户拖动鼠标框选，选区内保持原亮度并画边框。
-//! 设备、交换链、着色器都在启动时建好，所以弹出时只需要抓一帧、画一次（原型实测约 30ms）。
+//! 设备、交换链、着色器都在启动时建好，所以弹出时只需要抓一帧、画一次，本程序内约 7ms。
+//! 按键到屏幕出现画面的时间（60Hz 屏实测中位数约 20ms）主要取决于 DWM 在哪次刷新合成，
+//! 再压缩程序内的耗时也不会更早出现，见 docs/ARCHITECTURE.md 的"性能实测"。
 
 use std::time::Instant;
 
@@ -186,6 +188,8 @@ impl Overlay {
         if self.visible {
             return;
         }
+        // 钩子截获按键到主线程开始处理的时间（只有钩子方式才有）
+        let key_age = crate::hotkey::take_press_age_ms();
         let t0 = Instant::now();
         if let Err(e) = self.cap.grab(0) {
             // 抓不到就不弹：显示上一次的旧画面会误导用户
@@ -194,21 +198,32 @@ impl Overlay {
         }
         let t1 = Instant::now();
         self.sel = Sel::None;
-        // 先在隐藏状态下画好，显示出来的第一帧就是新画面；显示后再画一次，以防隐藏时的那帧没被采用
+        // 先在隐藏状态下画好，显示出来的第一帧就是新画面
         self.render();
+        let t2 = Instant::now();
+        // 不让 ShowWindow 顺带激活（后台进程激活会失败），前台交给 take_focus。
+        // 和 SW_SHOW 交替实测，画面出现的时间没有差别，但这一步只要约 3ms
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            self.take_focus();
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
         }
-        self.render();
+        let t3 = Instant::now();
+        let focus = unsafe { self.take_focus() };
+        let t4 = Instant::now();
+        // 以防隐藏时画的那帧没被采用，再补一帧。实测那帧通常还排在队列里（说明会被用上），
+        // 这时不等它，免得卡住主线程十几毫秒、拖慢紧接着的鼠标拖动
+        self.draw(DXGI_PRESENT_DO_NOT_WAIT);
+        let t5 = Instant::now();
         self.visible = true;
         let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
-        let t2 = Instant::now();
         eprintln!(
-            "[overlay] shown: grab {:.2}ms, draw+show {:.2}ms, total {:.2}ms",
+            "[overlay] shown: key->main {} | grab {:.2} | draw {:.2} | show {:.2} | focus {:.2} ({focus}) | redraw {:.2} | total {:.2} ms",
+            key_age.map_or_else(|| "-".to_string(), |v| format!("{v:.2}")),
             ms(t0, t1),
             ms(t1, t2),
-            ms(t0, t2)
+            ms(t2, t3),
+            ms(t3, t4),
+            ms(t4, t5),
+            ms(t0, t5)
         );
     }
 
@@ -339,6 +354,12 @@ impl Overlay {
     }
 
     fn render(&mut self) {
+        self.draw(DXGI_PRESENT(0));
+    }
+
+    /// 画一帧并 Present。交换链只排一帧（SetMaximumFrameLatency(1)），上一帧还没上屏时
+    /// 普通 Present 会等它；传 DXGI_PRESENT_DO_NOT_WAIT 则直接放弃这一帧。
+    fn draw(&mut self, present: DXGI_PRESENT) {
         let Some(frame) = self.cap.frame.clone() else {
             return;
         };
@@ -379,17 +400,25 @@ impl Overlay {
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             ctx.Draw(3, 0);
-            let _ = self.swap.Present(0, DXGI_PRESENT(0));
+            let _ = self.swap.Present(0, present);
         }
     }
 
     /// 把遮罩设为前台窗口，Esc、回车才能收到。
-    unsafe fn take_focus(&self) {
+    /// 返回用了哪种办法，写进日志。
+    unsafe fn take_focus(&self) -> &'static str {
         unsafe {
-            if SetForegroundWindow(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd {
-                return;
+            let is_fg = || GetForegroundWindow() == self.hwnd;
+            if SetForegroundWindow(self.hwnd).as_bool() && is_fg() {
+                return "direct";
             }
-            // 热键来自低级钩子时，本进程不一定有前台权限：临时挂到前台线程的输入队列上再设置
+            // 系统只允许"最后一次输入来自本进程"的程序抢前台。热键来自低级钩子时本进程不满足，
+            // 自己补发一个无效按键（和钩子里防开始菜单的是同一个）再试
+            crate::hotkey::send_noop_key();
+            if SetForegroundWindow(self.hwnd).as_bool() && is_fg() {
+                return "noop-input";
+            }
+            // 最后的办法：临时挂到前台线程的输入队列上。对方线程卡死时可能连带我们，所以只作后备
             let fg = GetForegroundWindow();
             let fg_tid = GetWindowThreadProcessId(fg, None);
             let me = GetCurrentThreadId();
@@ -401,14 +430,7 @@ impl Overlay {
             if attached {
                 let _ = AttachThreadInput(me, fg_tid, false);
             }
-            eprintln!(
-                "[overlay] foreground via AttachThreadInput: {}",
-                if GetForegroundWindow() == self.hwnd {
-                    "ok"
-                } else {
-                    "FAILED"
-                }
-            );
+            if is_fg() { "attach" } else { "FAILED" }
         }
     }
 }

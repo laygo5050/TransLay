@@ -6,9 +6,10 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,6 +31,10 @@ const VK_NOOP: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 static TARGET: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// 已经截获了 A 的按下，接下来 A 的自动重复和松开也要吞掉。
 static SWALLOWING: AtomicBool = AtomicBool::new(false);
+/// 计时零点，和下面的按键时刻配合，用来在日志里算"按键 → 主线程开始处理"的延迟。
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// 最近一次截获热键的时刻：EPOCH 之后的纳秒数 + 1，0 表示没有待处理的按键。
+static PRESSED_AT: AtomicU64 = AtomicU64::new(0);
 
 pub enum Hotkey {
     Registered(HWND),
@@ -55,6 +60,7 @@ impl Hotkey {
             }
         }
         TARGET.store(target.0, Ordering::Release);
+        EPOCH.get_or_init(Instant::now);
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("hotkey-hook".into())
@@ -132,6 +138,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
             if down && combo_held() {
                 SWALLOWING.store(true, Ordering::Relaxed);
+                if let Some(epoch) = EPOCH.get() {
+                    PRESSED_AT.store(epoch.elapsed().as_nanos() as u64 + 1, Ordering::Relaxed);
+                }
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(TARGET.load(Ordering::Acquire))),
@@ -163,7 +172,15 @@ fn combo_held() -> bool {
         && !key_down(VK_MENU)
 }
 
-unsafe fn send_noop_key() {
+/// 取走最近一次热键按下到现在的毫秒数（只有钩子方式有）。取过一次就清零。
+pub fn take_press_age_ms() -> Option<f64> {
+    let at = PRESSED_AT.swap(0, Ordering::Relaxed);
+    let epoch = EPOCH.get()?;
+    (at != 0).then(|| (epoch.elapsed().as_nanos() as u64).saturating_sub(at - 1) as f64 / 1e6)
+}
+
+/// 发送一次未分配虚拟键的按下和松开。除了防开始菜单，遮罩抢前台时也用它（见 overlay::take_focus）。
+pub fn send_noop_key() {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
