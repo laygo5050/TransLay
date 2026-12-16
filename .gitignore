@@ -10,3 +10,6 @@ node_modules/
 *.exe
 *.pdb
 *.ilk
+
+# 模型文件太大，不进仓库；来源和准备方法见 crates/ocr/README.md
+models/

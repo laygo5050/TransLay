@@ -1,0 +1,504 @@
+{
+  "languages": [
+    {
+      "cases": [
+        {
+          "cer": 0.0,
+          "cold_ms": 16.5789,
+          "height": 240,
+          "hot_median_ms": 4.0634,
+          "hot_min_ms": 3.6684,
+          "lines": 2,
+          "name": "en-dark-2line",
+          "ref_lines": 2,
+          "text": [
+            "Welcome to our website",
+            "Please choose a language"
+          ],
+          "width": 700
+        },
+        {
+          "cer": 0.23529411764705882,
+          "cold_ms": 6.7852,
+          "height": 320,
+          "hot_median_ms": 7.0595,
+          "hot_min_ms": 6.633100000000001,
+          "lines": 3,
+          "name": "mixed-4line",
+          "ref_lines": 4,
+          "text": [
+            "Local OCR 2026",
+            "(N, Hello World",
+            "Read more on page 15"
+          ],
+          "width": 820
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 10.25,
+          "height": 400,
+          "hot_median_ms": 10.3709,
+          "hot_min_ms": 9.3761,
+          "lines": 7,
+          "name": "dense-7line",
+          "ref_lines": 7,
+          "text": [
+            "Chapter 3. Reading a graph",
+            "Horizontal axis: time in seconds",
+            "Vertical axis: distance in metres",
+            "Check the labels before comparing values.",
+            "The line rises between 12 and 14 seconds.",
+            "What is the average speed?",
+            "Select an answer to continue."
+          ],
+          "width": 1024
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 2.7911,
+          "height": 200,
+          "hot_median_ms": 2.3717,
+          "hot_min_ms": 2.3122,
+          "lines": 2,
+          "name": "short-2line",
+          "ref_lines": 2,
+          "text": [
+            "Account settings",
+            "Save changes"
+          ],
+          "width": 480
+        },
+        {
+          "cer": 0.8709677419354839,
+          "cold_ms": 31.1049,
+          "height": 440,
+          "hot_median_ms": 32.1278,
+          "hot_min_ms": 30.4882,
+          "lines": 2,
+          "name": "zh-article",
+          "ref_lines": 6,
+          "text": [
+            "2026.120",
+            "Win + Shift + A, ESC"
+          ],
+          "width": 1520
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 41.2718,
+          "height": 620,
+          "hot_median_ms": 34.3657,
+          "hot_min_ms": 33.407,
+          "lines": 10,
+          "name": "en-article",
+          "ref_lines": 10,
+          "text": [
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 x 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved."
+          ],
+          "width": 1600
+        },
+        {
+          "cer": 0.9583333333333334,
+          "cold_ms": 13.6661,
+          "height": 300,
+          "hot_median_ms": 12.6921,
+          "hot_min_ms": 12.471599999999999,
+          "lines": 1,
+          "name": "ja-text",
+          "ref_lines": 4,
+          "text": [
+            "2-1"
+          ],
+          "width": 1120
+        },
+        {
+          "cer": 0.15151515151515152,
+          "cold_ms": 8.6453,
+          "height": 260,
+          "hot_median_ms": 7.963299999999999,
+          "hot_min_ms": 7.649,
+          "lines": 7,
+          "name": "ui-small",
+          "ref_lines": 7,
+          "text": [
+            "File Edit View Help",
+            "Save the current document before closing?",
+            "Your changes will be lost if you don't save them.",
+            "Do not ask me again",
+            "Last saved 5 minutes ago",
+            "Ln 12, col 48",
+            "100%"
+          ],
+          "width": 520
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 4.0226999999999995,
+          "height": 72,
+          "hot_median_ms": 4.3006,
+          "hot_min_ms": 3.8745,
+          "lines": 1,
+          "name": "single-line",
+          "ref_lines": 1,
+          "text": [
+            "The quick brown fox jumps over the lazy dog 0123456789"
+          ],
+          "width": 1240
+        },
+        {
+          "cer": 0.2417452830188679,
+          "cold_ms": 113.4614,
+          "height": 2000,
+          "hot_median_ms": 117.46180000000001,
+          "hot_min_ms": 111.8528,
+          "lines": 17,
+          "name": "fullscreen-doc",
+          "ref_lines": 24,
+          "text": [
+            "TransLay Notes",
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 x 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved.",
+            "2026.120",
+            "Win + Shift + A, ESC",
+            "2-1",
+            "Settings",
+            "Language: English Chinese",
+            "Engine: Local"
+          ],
+          "width": 3200
+        },
+        {
+          "cer": 0.32954545454545453,
+          "cold_ms": 55.8417,
+          "height": 1080,
+          "hot_median_ms": 51.017,
+          "hot_min_ms": 50.4062,
+          "lines": 35,
+          "name": "fullscreen-ui-1x",
+          "ref_lines": 30,
+          "text": [
+            "File Edit",
+            "EXPLORER",
+            "Selection",
+            "View",
+            "Go",
+            "Run Term inal Help",
+            "pub fn {",
+            "capture.rs",
+            "overlay rs",
+            "app.rs",
+            "clipboard.rs",
+            "Cargo.toml",
+            "README.md",
+            "main",
+            "let factoty:",
+            "let mut out",
+            "for adapter",
+            "// Skip",
+            "unsafe { CreateDXGIFactoryI()? } ;",
+            "IDXGIFactory1",
+            "Vec:",
+            "in adapters (&factory) {",
+            "outputs that fail and keep the rest",
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (D8Net).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "2026.12.",
+            "Problems Output Debug Console Terminal",
+            "warning: unused variable: •scale' (crates/ocr/src/det.rsß2)",
+            "Ln 42, col 17",
+            "Spaces:4 UTF-8 CRLF Rust",
+            "Ln 1, col 1"
+          ],
+          "width": 1920
+        }
+      ],
+      "cer_mean": 0.2534000983632136,
+      "hot_median_sum_ms": 283.79380000000003,
+      "language": "en-US",
+      "load_ms": 7.6511000000000005,
+      "memory_mb": {
+        "private": 48.7265625,
+        "working_set": 60.64453125
+      }
+    },
+    {
+      "cases": [
+        {
+          "cer": 0.025,
+          "cold_ms": 32.8758,
+          "height": 240,
+          "hot_median_ms": 12.6149,
+          "hot_min_ms": 12.485100000000001,
+          "lines": 2,
+          "name": "en-dark-2line",
+          "ref_lines": 2,
+          "text": [
+            "Welcome to our website",
+            "PIease choose a language"
+          ],
+          "width": 700
+        },
+        {
+          "cer": 0.23529411764705882,
+          "cold_ms": 17.625,
+          "height": 320,
+          "hot_median_ms": 14.8804,
+          "hot_min_ms": 14.561,
+          "lines": 4,
+          "name": "mixed-4line",
+          "ref_lines": 4,
+          "text": [
+            "Local OCR 2026",
+            "亻 尔 女 子 ， 世 界 H 0 World",
+            "東 京 小 京 都 八",
+            "Read more on page 15"
+          ],
+          "width": 820
+        },
+        {
+          "cer": 0.01020408163265306,
+          "cold_ms": 51.3154,
+          "height": 400,
+          "hot_median_ms": 55.6097,
+          "hot_min_ms": 54.863099999999996,
+          "lines": 7,
+          "name": "dense-7line",
+          "ref_lines": 7,
+          "text": [
+            "Chapter 3 ． Reading a graph",
+            "Horizontal axiS: time in seconds",
+            "Vertical axis: distance in metres",
+            "Check the labels before comparing values.",
+            "The line rises between 12 and 14 seconds.",
+            "What is the average speed?",
+            "Select an answer tO continue."
+          ],
+          "width": 1024
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 9.4477,
+          "height": 200,
+          "hot_median_ms": 8.984300000000001,
+          "hot_min_ms": 8.4071,
+          "lines": 2,
+          "name": "short-2line",
+          "ref_lines": 2,
+          "text": [
+            "Accou nt settings",
+            "Save changes"
+          ],
+          "width": 480
+        },
+        {
+          "cer": 0.03225806451612903,
+          "cold_ms": 47.098,
+          "height": 440,
+          "hot_median_ms": 47.927699999999994,
+          "hot_min_ms": 46.5738,
+          "lines": 6,
+          "name": "zh-article",
+          "ref_lines": 6,
+          "text": [
+            "本 地 文 字 识 另 刂 不 需 要 联 网 ， 截 图 后 在 几 十 毫 秒 内 给 出 结 果 。",
+            "翻 译 模 型 同 样 运 行 在 本 机 ， 隐 私 数 据 不 会 离 开 你 的 电 脑 。",
+            "如 果 需 要 更 准 确 的 译 文 ， 可 以 在 设 置 里 开 启 在 线 翻 译 。",
+            "支 持 中 文 、 英 文 和 日 文 混 排 ， 也 能 识 另 刂 表 格 里 的 数 字 2026 ， 12 。",
+            "快 捷 键 是 Win+Shift+A, 按 Esc 取 消 截 图 。",
+            "（ 注 意 ： 管 理 员 权 限 运 行 的 窗 口 里 ， 快 捷 键 可 能 无 效 ）"
+          ],
+          "width": 1520
+        },
+        {
+          "cer": 0.01950354609929078,
+          "cold_ms": 175.176,
+          "height": 620,
+          "hot_median_ms": 169.7408,
+          "hot_min_ms": 166.686,
+          "lines": 10,
+          "name": "en-article",
+          "ref_lines": 10,
+          "text": [
+            "Desktop duplication returns the most recent fra m e in under a millisecond.",
+            "The overlay window is created at startup and simply shown 0 n demand,",
+            "which keeps the popup latency close t0 two display refres h intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized t0 a height of 48 pixels, and",
+            "passed tO the recognizer, which emits O n e character per time step.",
+            "Results a re merged intO paragraphs before translation; see Section 4 ． 2 ．",
+            "Measured 0 n a Ryze n 7 6800H ： 3200 x 2000 at 90 H z, Windows 1 1 Pro.",
+            "Questions? Email support O r open a n issue on the project page.",
+            "Version 0 ． 1 ． 0 (build 2026 一 12 一 16 ） _ all rights reserved."
+          ],
+          "width": 1600
+        },
+        {
+          "cer": 0.5694444444444444,
+          "cold_ms": 30.8428,
+          "height": 300,
+          "hot_median_ms": 30.176399999999997,
+          "hot_min_ms": 25.0061,
+          "lines": 4,
+          "name": "ja-text",
+          "ref_lines": 4,
+          "text": [
+            "設 定 朰 保 存 匕 圭 匕 。",
+            "丿 尸 亻 儿 見 0 力 \\ 刂 圭 世 凡 。 乞 0 一 度 試 匕 〈 岂 lu \\ 。",
+            "東 京 都 千 代 田 区 丸 ． 内 一 丁 目 2 一 1",
+            "次 八 進 二 「 同 意 」 在 押 匕 ℃ 〈 凯 、 。"
+          ],
+          "width": 1120
+        },
+        {
+          "cer": 0.22424242424242424,
+          "cold_ms": 80.541,
+          "height": 260,
+          "hot_median_ms": 76.22080000000001,
+          "hot_min_ms": 72.11280000000001,
+          "lines": 7,
+          "name": "ui-small",
+          "ref_lines": 7,
+          "text": [
+            "FiIe Ed it View Help",
+            "Save the current document before closing?",
+            "Your changes will be lost ifyou don't s 已 them.",
+            "[ 囗 DO not ask me again",
+            "Last saved 5 minutes ago",
+            "Ln 1 《 引 48",
+            "10 〕 ％"
+          ],
+          "width": 520
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": 17.756600000000002,
+          "height": 72,
+          "hot_median_ms": 17.774,
+          "hot_min_ms": 16.715799999999998,
+          "lines": 1,
+          "name": "single-line",
+          "ref_lines": 1,
+          "text": [
+            "The quick brown foxjumps over the lazy dog 0123456789"
+          ],
+          "width": 1240
+        },
+        {
+          "cer": 0.0695754716981132,
+          "cold_ms": 320.3326,
+          "height": 2000,
+          "hot_median_ms": 292.15819999999997,
+          "hot_min_ms": 279.2847,
+          "lines": 24,
+          "name": "fullscreen-doc",
+          "ref_lines": 24,
+          "text": [
+            "TransLay N0tes",
+            "Desktop duplication returns the most recent fra m e in under a millisecond.",
+            "The overlay window is created at startup and simply shown 0 n demand,",
+            "which keeps the popup latency close t0 two display refres h intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized t0 a height of 48 pixels, and",
+            "passed tO the recognizer, which emits O n e character per time step.",
+            "Results a re merged intO paragraphs before translation; see Section 4 ． 2 ．",
+            "Measured 0 n a Ryze n 7 6800H ： 3200 x 2000 at 90 H z, Windows 1 1 Pro.",
+            "Questions? Email support O r open a n issue on the project page.",
+            "Version 0 ． 1 ． 0 (build 2026 一 12 一 16 ） _ all rights reserved.",
+            "本 地 文 字 识 另 刂 不 需 要 联 网 ， 截 图 后 在 几 十 毫 秒 内 给 出 结 果 。",
+            "翻 译 模 型 同 样 运 行 在 本 机 ， 隐 私 数 据 不 会 离 开 你 的 电 脑 。",
+            "如 果 需 要 更 准 确 的 译 文 ， 可 以 在 设 置 里 开 启 在 线 翻 译 。",
+            "支 持 中 文 、 英 文 和 日 文 混 排 ， 也 能 识 另 刂 表 格 里 的 数 字 2026 ， 12 。",
+            "快 捷 键 是 Win+Shift+A, 按 Esc 取 消 截 图 。",
+            "（ 注 意 ： 管 理 员 权 限 运 行 的 窗 口 里 ， 快 捷 键 可 能 无 效 ）",
+            "設 定 朰 保 存 匕 圭 匕 。",
+            "丿 尸 亻 儿 見 0 力 \\ 刂 圭 世 凡 。 乞 0 一 度 試 匕 〈 岂 lu \\ 。",
+            "東 京 都 千 代 田 区 丸 ． 内 一 丁 目 2 一 1",
+            "次 八 進 二 「 同 意 」 在 押 匕 ℃ 〈 凯 、 。",
+            "Settings",
+            "Language: English - Chinese",
+            "Engine: Local"
+          ],
+          "width": 3200
+        },
+        {
+          "cer": 0.29545454545454547,
+          "cold_ms": 289.7861,
+          "height": 1080,
+          "hot_median_ms": 256.06329999999997,
+          "hot_min_ms": 247.835,
+          "lines": 35,
+          "name": "fullscreen-ui-1x",
+          "ref_lines": 30,
+          "text": [
+            "FiIe Ed it",
+            "EXPLORER",
+            "SeIection",
+            "View",
+            "GO",
+            "Run 爬 rm inal Help",
+            "pub f n capture a110 一 > Resu1t<Vec<Capture>> {",
+            "capture.rs",
+            "overlay.rs",
+            "app•rs",
+            "clipboard.rs",
+            "〔 酊 go.tom 《",
+            "README.md",
+            "1et factory•",
+            "fo 「 adapter",
+            "/ / Skip",
+            "unsafe { CreateDXGIFactoryI （ 〕 ？ } ；",
+            "IDXGIFaCtoryl",
+            "in adapters (&factory) {",
+            "outputs that fail and keep the 「 已 st",
+            "Desktop duplication returns the most recent frame in under 彐 millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses 3 dlfferentiable binanzation network 〔 D8Net).",
+            "Each detected line is cropped, resized to 彐 height of 48 pixels, and",
+            "passed tO the recognizer, which emits one character per time step.",
+            "本 地 文 字 识 别 不 需 要 联 网 。 截 認 后 在 月 」 十 醒 秒 丙 给 土 陌 果 ．",
+            "酗 讠 畢 樘 型 同 样 运 行 在 本 机 。 礻 氐 数 据 不 窨 离 开 你 的 电 脑 ．",
+            "如 果 需 要 更 准 确 的 译 文 。 可 以 在 设 里 开 启 在 线 译 ．",
+            "支 恃 中 文 、 英 文 和 日 交 排 。 也 能 识 别 表 格 里 的 数 字 2026 ． 12 。",
+            "problems 0 」 tput Debug 《 0 「 50e 爬 rmin 引",
+            "warning ： unused v i 已 b 《 已 ． 引 (crates/ocr/src/det.rs:42)",
+            "Ln 4 《 0 引 17",
+            "Spaces ： 4 UTF-8 CRLF Rust",
+            "Ln I, Co 《 1"
+          ],
+          "width": 1920
+        }
+      ],
+      "cer_mean": 0.1346342450667872,
+      "hot_median_sum_ms": 982.1505,
+      "language": "zh-Hans-CN",
+      "load_ms": 0.6022,
+      "memory_mb": {
+        "private": 56.515625,
+        "working_set": 65.7265625
+      }
+    }
+  ],
+  "runs": 5
+}

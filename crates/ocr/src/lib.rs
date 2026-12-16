@@ -1,0 +1,351 @@
+//! PP-OCRv5 文字识别（检测 + 识别），基于 ONNX Runtime。
+
+mod det;
+mod error;
+pub mod eval;
+mod rec;
+mod resize;
+
+pub use error::{Error, Result};
+pub use eval::{cer, normalize};
+
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use ndarray::Array4;
+use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::value::TensorRef;
+
+use error::lift;
+use rec::Sample;
+
+/// 一张 BGRA8 图片（和截屏得到的格式一样），每行 stride 字节
+pub struct Image<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub bgra: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Cpu,
+    DirectMl,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub backend: Backend,
+    /// 推理线程数（intra-op）。实测 8 最快；多开几个会话并行反而更慢、更占内存
+    pub threads: usize,
+    /// 线程池空闲时是否自旋等待
+    pub spin: bool,
+    /// 检测输入最长边上限，0 表示不缩小（但不超过 4000）
+    pub det_max_side: u32,
+    pub bin_thresh: f32,
+    pub box_thresh: f32,
+    pub unclip_ratio: f32,
+    /// 识别一批几行。实测 1 最好：一批里每行都要补到最宽那行，白算很多
+    pub rec_batch: usize,
+    /// 识别输入至少多宽，短词右边补到这个宽度。PaddleOCR 用 320
+    pub rec_min_width: u32,
+    /// 识别平均置信度低于它的行丢掉
+    pub score_thresh: f32,
+    /// CPU 后端是否用 ONNX Runtime 的内存池。关掉省内存，但识别慢 3–4 倍
+    pub arena: bool,
+    /// 是否按输入尺寸缓存内存规划（输入尺寸经常变时会越攒越多）
+    pub mem_pattern: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Cpu,
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
+            spin: false,
+            det_max_side: 960,
+            bin_thresh: 0.3,
+            box_thresh: 0.6,
+            unclip_ratio: 1.5,
+            rec_batch: 1,
+            rec_min_width: 320,
+            score_thresh: 0.5,
+            arena: true,
+            mem_pattern: false,
+        }
+    }
+}
+
+/// x0, y0, x1, y1，原图像素，x1/y1 不含
+pub struct Line {
+    pub text: String,
+    pub score: f32,
+    pub rect: [i32; 4],
+}
+
+/// 各阶段耗时，毫秒
+#[derive(Default, Clone, Copy)]
+pub struct Timing {
+    pub det_pre: f64,
+    pub det_run: f64,
+    pub det_post: f64,
+    pub rec_pre: f64,
+    pub rec_run: f64,
+    pub total: f64,
+}
+
+pub struct Engine {
+    /// 会话里已经克隆了一份。ORT 每个进程只能建一个 Environment，这里再留一份。
+    #[allow(dead_code)]
+    env: ort::environment::Environment,
+    det: Session,
+    rec: Session,
+    dict: Vec<String>,
+    det_load_ms: f64,
+    rec_load_ms: f64,
+}
+
+fn shared_env() -> Result<ort::environment::Environment> {
+    // 建过之后即使释放也不能再建，所以第一次的环境留在进程里复用。
+    static CELL: OnceLock<std::result::Result<ort::environment::Environment, String>> =
+        OnceLock::new();
+    let slot = CELL.get_or_init(|| {
+        ort::init()
+            .with_name("translay-ocr")
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    match slot {
+        Ok(env) => Ok(env.clone()),
+        Err(message) => Err(Error(message.clone())),
+    }
+}
+
+fn session(env: &ort::environment::Environment, path: &Path, opts: &Options) -> Result<Session> {
+    let mut builder = lift(Session::builder(env))?;
+    builder = lift(builder.with_intra_threads(opts.threads))?;
+    builder = lift(builder.with_inter_threads(1))?;
+    builder = lift(builder.with_optimization_level(GraphOptimizationLevel::All))?;
+    if !opts.spin {
+        builder = lift(builder.with_intra_op_spinning(false))?;
+        builder = lift(builder.with_inter_op_spinning(false))?;
+    }
+    if !opts.mem_pattern {
+        builder = lift(builder.with_memory_pattern(false))?;
+    }
+    if !opts.arena && opts.backend == Backend::Cpu {
+        // 不用内存池：每次推理的中间结果用完就还给系统，常驻时内存不会停在最大那次的水平
+        builder = lift(builder.with_memory_pattern(false))?;
+        builder = lift(builder.with_execution_providers([
+            ort::ep::CPU::default().with_arena_allocator(false).build(),
+        ]))?;
+    }
+    if opts.backend == Backend::DirectMl {
+        builder = lift(builder.with_memory_pattern(false))?;
+        builder = lift(builder.with_parallel_execution(false))?;
+        builder = lift(builder.with_execution_providers([ort::ep::DirectML::default().build()]))?;
+    }
+    lift(builder.commit_from_file(path))
+}
+
+fn load_dict(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)?;
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if lines.len() != 18383 {
+        return Err(Error(format!(
+            "dict.txt 应有 18383 行，实际 {}",
+            lines.len()
+        )));
+    }
+    Ok(lines)
+}
+
+fn check_image(img: &Image<'_>) -> Result<()> {
+    if img.width == 0 || img.height == 0 {
+        return Err(Error("图片宽或高为 0".into()));
+    }
+    let row = img.width as usize * 4;
+    if img.stride < row {
+        return Err(Error("stride 小于一行的字节数".into()));
+    }
+    let need = img.stride * (img.height as usize - 1) + row;
+    if img.bgra.len() < need {
+        return Err(Error("图片缓冲区太短".into()));
+    }
+    Ok(())
+}
+
+fn elapsed_ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+fn run_f32(
+    session: &mut Session,
+    data: Vec<f32>,
+    shape: [usize; 4],
+) -> Result<(Vec<i64>, Vec<f32>)> {
+    let array = lift(Array4::from_shape_vec(shape, data))?;
+    let input = lift(TensorRef::from_array_view(&array))?;
+    let outputs = lift(session.run(ort::inputs![input]))?;
+    let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
+    Ok((out_shape.iter().copied().collect(), slice.to_vec()))
+}
+
+impl Engine {
+    pub fn new(models_dir: &Path, opts: &Options) -> Result<Engine> {
+        let env = shared_env()?;
+        let t = Instant::now();
+        let det = session(&env, &models_dir.join("det.onnx"), opts)?;
+        let det_load_ms = elapsed_ms(t);
+        let t = Instant::now();
+        let rec = session(&env, &models_dir.join("rec.onnx"), opts)?;
+        let rec_load_ms = elapsed_ms(t);
+        let dict = load_dict(&models_dir.join("dict.txt"))?;
+        Ok(Engine {
+            env,
+            det,
+            rec,
+            dict,
+            det_load_ms,
+            rec_load_ms,
+        })
+    }
+
+    /// 检测 + 识别，结果按阅读顺序
+    pub fn recognize(&mut self, img: &Image<'_>, opts: &Options) -> Result<(Vec<Line>, Timing)> {
+        let start = Instant::now();
+        check_image(img)?;
+        let t = Instant::now();
+        let prep = det::prepare(img, opts.det_max_side);
+        let det_pre = elapsed_ms(t);
+        let t = Instant::now();
+        let (shape, prob) = run_f32(
+            &mut self.det,
+            prep.data,
+            [1, 3, prep.height as usize, prep.width as usize],
+        )?;
+        if shape.len() != 4
+            || shape[2] != i64::from(prep.height)
+            || shape[3] != i64::from(prep.width)
+        {
+            return Err(Error(format!(
+                "检测输出形状 {shape:?} 与输入 1x3x{}x{} 不符",
+                prep.height, prep.width
+            )));
+        }
+        let det_run = elapsed_ms(t);
+        let t = Instant::now();
+        let boxes = det::postprocess(
+            &prob,
+            prep.width as usize,
+            prep.valid_w as usize,
+            prep.valid_h as usize,
+            &det::PostParams {
+                scale: prep.scale,
+                img_w: img.width,
+                img_h: img.height,
+                bin_thresh: opts.bin_thresh,
+                box_thresh: opts.box_thresh,
+                unclip_ratio: opts.unclip_ratio,
+            },
+        );
+        let det_post = elapsed_ms(t);
+        let t = Instant::now();
+        let samples = rec::crop_boxes(img, &boxes);
+        let mut rec_pre = elapsed_ms(t);
+        let (lines, pre2, rec_run) = self.recognize_samples(samples, opts)?;
+        rec_pre += pre2;
+        Ok((
+            lines,
+            Timing {
+                det_pre,
+                det_run,
+                det_post,
+                rec_pre,
+                rec_run,
+                total: elapsed_ms(start),
+            },
+        ))
+    }
+
+    /// 跳过检测，把整张图当成一行直接识别。图要裁得紧贴文字，上下留白多了字会被缩小、认错
+    pub fn recognize_line(
+        &mut self,
+        img: &Image<'_>,
+        opts: &Options,
+    ) -> Result<(Vec<Line>, Timing)> {
+        let start = Instant::now();
+        check_image(img)?;
+        let t = Instant::now();
+        let sample = rec::whole_image(img);
+        let mut rec_pre = elapsed_ms(t);
+        let (lines, pre2, rec_run) = self.recognize_samples(vec![sample], opts)?;
+        rec_pre += pre2;
+        Ok((
+            lines,
+            Timing {
+                rec_pre,
+                rec_run,
+                total: elapsed_ms(start),
+                ..Timing::default()
+            },
+        ))
+    }
+
+    /// 两个模型各自的加载耗时（毫秒）
+    pub fn load_ms(&self) -> (f64, f64) {
+        (self.det_load_ms, self.rec_load_ms)
+    }
+
+    fn recognize_samples(
+        &mut self,
+        mut samples: Vec<Sample>,
+        opts: &Options,
+    ) -> Result<(Vec<Line>, f64, f64)> {
+        samples.retain(|s| s.width > 0 && s.height > 0);
+        samples.sort_by(|a, b| {
+            let ra = a.width as f64 / a.height as f64;
+            let rb = b.width as f64 / b.height as f64;
+            ra.total_cmp(&rb)
+        });
+        let batch = opts.rec_batch.max(1);
+        let mut rec_pre = 0.0;
+        let mut rec_run = 0.0;
+        let mut pending = Vec::new();
+        for chunk in samples.chunks(batch) {
+            let t = Instant::now();
+            let (tensor, width) = rec::make_tensor(chunk, opts.rec_min_width);
+            rec_pre += elapsed_ms(t);
+            let t = Instant::now();
+            let (shape, mut data) =
+                run_f32(&mut self.rec, tensor, [chunk.len(), 3, 48, width as usize])?;
+            rec_run += elapsed_ms(t);
+            let decoded = rec::decode_batch(&mut data, &shape, &self.dict)?;
+            if decoded.len() != chunk.len() {
+                return Err(Error(format!(
+                    "识别输出条数 {} 与输入 {} 不符",
+                    decoded.len(),
+                    chunk.len()
+                )));
+            }
+            for (sample, (text, score)) in chunk.iter().zip(decoded) {
+                if text.is_empty() || score < opts.score_thresh {
+                    continue;
+                }
+                pending.push((
+                    sample.index,
+                    Line {
+                        text,
+                        score,
+                        rect: sample.rect,
+                    },
+                ));
+            }
+        }
+        pending.sort_by_key(|(index, _)| *index);
+        let lines = pending.into_iter().map(|(_, line)| line).collect();
+        Ok((lines, rec_pre, rec_run))
+    }
+}

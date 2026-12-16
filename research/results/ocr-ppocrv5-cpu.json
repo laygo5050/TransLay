@@ -1,0 +1,1027 @@
+{
+  "combos": [
+    {
+      "backend": "cpu",
+      "cases": [
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.41459999999999997,
+            "det_pre": 1.1798,
+            "det_run": 24.7244,
+            "rec_pre": 1.0895,
+            "rec_run": 37.351,
+            "total": 66.291
+          },
+          "height": 240,
+          "hot_median": {
+            "det_post": 0.40349999999999997,
+            "det_pre": 1.2114,
+            "det_run": 21.3978,
+            "rec_pre": 1.3008,
+            "rec_run": 36.364200000000004,
+            "total": 60.087
+          },
+          "hot_min": {
+            "det_post": 0.3736,
+            "det_pre": 1.1506,
+            "det_run": 19.464100000000002,
+            "rec_pre": 1.1089,
+            "rec_run": 32.4927,
+            "total": 59.397400000000005
+          },
+          "lines": 2,
+          "mode": "detect",
+          "name": "en-dark-2line",
+          "ref_lines": 2,
+          "text": [
+            "Welcome to our website",
+            "Please choose a language"
+          ],
+          "width": 700
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.5052,
+            "det_pre": 1.9397,
+            "det_run": 32.1332,
+            "rec_pre": 1.8510999999999997,
+            "rec_run": 63.646699999999996,
+            "total": 102.4047
+          },
+          "height": 320,
+          "hot_median": {
+            "det_post": 0.5166,
+            "det_pre": 1.8516,
+            "det_run": 31.571099999999998,
+            "rec_pre": 1.8321999999999998,
+            "rec_run": 63.707300000000004,
+            "total": 100.9594
+          },
+          "hot_min": {
+            "det_post": 0.49129999999999996,
+            "det_pre": 1.8119,
+            "det_run": 29.118100000000002,
+            "rec_pre": 1.7637999999999998,
+            "rec_run": 62.6316,
+            "total": 99.04010000000001
+          },
+          "lines": 4,
+          "mode": "detect",
+          "name": "mixed-4line",
+          "ref_lines": 4,
+          "text": [
+            "Local OCR 2026",
+            "你好，世界 Hello World",
+            "東京駅から京都へ",
+            "Read more on page 15"
+          ],
+          "width": 820
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.6627,
+            "det_pre": 12.8385,
+            "det_run": 44.7571,
+            "rec_pre": 4.7863999999999995,
+            "rec_run": 135.912,
+            "total": 204.6925
+          },
+          "height": 400,
+          "hot_median": {
+            "det_post": 0.7184,
+            "det_pre": 13.760200000000001,
+            "det_run": 45.8666,
+            "rec_pre": 4.379700000000001,
+            "rec_run": 133.92649999999998,
+            "total": 206.09459999999999
+          },
+          "hot_min": {
+            "det_post": 0.6608999999999999,
+            "det_pre": 12.8019,
+            "det_run": 44.2393,
+            "rec_pre": 4.3389,
+            "rec_run": 131.3452,
+            "total": 200.1783
+          },
+          "lines": 7,
+          "mode": "detect",
+          "name": "dense-7line",
+          "ref_lines": 7,
+          "text": [
+            "Chapter 3. Reading a graph",
+            "Horizontal axis: time in seconds",
+            "Vertical axis: distance in metres",
+            "Check the labels before comparing values.",
+            "The line rises between 12 and 14 seconds.",
+            "What is the average speed?",
+            "Select an answer to continue."
+          ],
+          "width": 1024
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.1967,
+            "det_pre": 0.6804,
+            "det_run": 13.151100000000001,
+            "rec_pre": 0.7019000000000001,
+            "rec_run": 30.2223,
+            "total": 46.0057
+          },
+          "height": 200,
+          "hot_median": {
+            "det_post": 0.2082,
+            "det_pre": 0.6837,
+            "det_run": 13.731,
+            "rec_pre": 0.6591,
+            "rec_run": 29.5427,
+            "total": 45.6822
+          },
+          "hot_min": {
+            "det_post": 0.19369999999999998,
+            "det_pre": 0.6683,
+            "det_run": 13.4908,
+            "rec_pre": 0.6356999999999999,
+            "rec_run": 28.1131,
+            "total": 44.2943
+          },
+          "lines": 2,
+          "mode": "detect",
+          "name": "short-2line",
+          "ref_lines": 2,
+          "text": [
+            "Account settings",
+            "Save changes"
+          ],
+          "width": 480
+        },
+        {
+          "cer": 0.0064516129032258064,
+          "cold_ms": {
+            "det_post": 0.7747,
+            "det_pre": 11.8887,
+            "det_run": 32.2472,
+            "rec_pre": 7.902300000000001,
+            "rec_run": 192.8313,
+            "total": 255.7452
+          },
+          "height": 440,
+          "hot_median": {
+            "det_post": 0.6729,
+            "det_pre": 13.2627,
+            "det_run": 33.0915,
+            "rec_pre": 7.722200000000001,
+            "rec_run": 188.9252,
+            "total": 252.79200000000003
+          },
+          "hot_min": {
+            "det_post": 0.6541,
+            "det_pre": 12.2406,
+            "det_run": 31.7985,
+            "rec_pre": 7.1597,
+            "rec_run": 182.5078,
+            "total": 244.7399
+          },
+          "lines": 6,
+          "mode": "detect",
+          "name": "zh-article",
+          "ref_lines": 6,
+          "text": [
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识別表格里的数字 2026.12。",
+            "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+            "(注意：管理员权限运行的窗口里，快捷键可能无效)"
+          ],
+          "width": 1520
+        },
+        {
+          "cer": 0.0017730496453900709,
+          "cold_ms": {
+            "det_post": 1.6325,
+            "det_pre": 17.1853,
+            "det_run": 45.1443,
+            "rec_pre": 14.979399999999998,
+            "rec_run": 350.8879,
+            "total": 447.9361
+          },
+          "height": 620,
+          "hot_median": {
+            "det_post": 1.1297,
+            "det_pre": 14.878300000000001,
+            "det_run": 44.2233,
+            "rec_pre": 14.678500000000001,
+            "rec_run": 347.4546,
+            "total": 443.7488
+          },
+          "hot_min": {
+            "det_post": 1.1177,
+            "det_pre": 14.5776,
+            "det_run": 44.1684,
+            "rec_pre": 13.9076,
+            "rec_run": 343.7048,
+            "total": 436.3486
+          },
+          "lines": 10,
+          "mode": "detect",
+          "name": "en-article",
+          "ref_lines": 10,
+          "text": [
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 × 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved."
+          ],
+          "width": 1600
+        },
+        {
+          "cer": 0.013888888888888888,
+          "cold_ms": {
+            "det_post": 0.592,
+            "det_pre": 9.2547,
+            "det_run": 30.971,
+            "rec_pre": 2.8280000000000003,
+            "rec_run": 83.63309999999998,
+            "total": 130.9563
+          },
+          "height": 300,
+          "hot_median": {
+            "det_post": 0.5912,
+            "det_pre": 10.1949,
+            "det_run": 31.887600000000003,
+            "rec_pre": 2.862,
+            "rec_run": 81.2114,
+            "total": 130.1757
+          },
+          "hot_min": {
+            "det_post": 0.5710999999999999,
+            "det_pre": 9.1042,
+            "det_run": 30.4812,
+            "rec_pre": 2.6509,
+            "rec_run": 79.993,
+            "total": 128.93650000000002
+          },
+          "lines": 4,
+          "mode": "detect",
+          "name": "ja-text",
+          "ref_lines": 4,
+          "text": [
+            "設定を保存しました。",
+            "フアイルが見つかりません。もう一度お試しください。",
+            "東京都千代田区丸の内一丁目 2-1",
+            "次へ進むには「同意する」を押してください。"
+          ],
+          "width": 1120
+        },
+        {
+          "cer": 0.006060606060606061,
+          "cold_ms": {
+            "det_post": 0.3634,
+            "det_pre": 1.1219,
+            "det_run": 19.139699999999998,
+            "rec_pre": 3.8769000000000005,
+            "rec_run": 193.44330000000002,
+            "total": 225.40650000000002
+          },
+          "height": 260,
+          "hot_median": {
+            "det_post": 0.3208,
+            "det_pre": 0.9964,
+            "det_run": 18.9427,
+            "rec_pre": 3.8521999999999994,
+            "rec_run": 195.35,
+            "total": 227.26250000000002
+          },
+          "hot_min": {
+            "det_post": 0.2898,
+            "det_pre": 0.9523999999999999,
+            "det_run": 17.7927,
+            "rec_pre": 3.7771,
+            "rec_run": 192.6247,
+            "total": 224.38350000000003
+          },
+          "lines": 12,
+          "mode": "detect",
+          "name": "ui-small",
+          "ref_lines": 7,
+          "text": [
+            "File",
+            "Edit View Help",
+            "Save the current document before closing?",
+            "Your changes will be lost if you don't save them.",
+            "□ Do not ask me again",
+            "Save",
+            "Don't Save",
+            "Cancel",
+            "Last saved 5 minutes ago",
+            "Ln 12, Col 48",
+            "UTF-8",
+            "100%"
+          ],
+          "width": 520
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.1993,
+            "det_pre": 2.0724,
+            "det_run": 9.7324,
+            "rec_pre": 1.1464,
+            "rec_run": 30.2159,
+            "total": 45.2404
+          },
+          "height": 72,
+          "hot_median": {
+            "det_post": 0.2064,
+            "det_pre": 2.1746,
+            "det_run": 9.552299999999999,
+            "rec_pre": 1.2397,
+            "rec_run": 31.1526,
+            "total": 46.3615
+          },
+          "hot_min": {
+            "det_post": 0.20249999999999999,
+            "det_pre": 2.0313000000000003,
+            "det_run": 8.654300000000001,
+            "rec_pre": 1.2102,
+            "rec_run": 29.8244,
+            "total": 44.787
+          },
+          "lines": 1,
+          "mode": "detect",
+          "name": "single-line",
+          "ref_lines": 1,
+          "text": [
+            "The quick brown fox jumps over the lazy dog 0123456789"
+          ],
+          "width": 1240
+        },
+        {
+          "cer": 0.0023584905660377358,
+          "cold_ms": {
+            "det_post": 1.2091,
+            "det_pre": 48.861000000000004,
+            "det_run": 78.47160000000001,
+            "rec_pre": 22.1755,
+            "rec_run": 584.7446000000001,
+            "total": 763.336
+          },
+          "height": 2000,
+          "hot_median": {
+            "det_post": 1.3049,
+            "det_pre": 46.032700000000006,
+            "det_run": 78.4708,
+            "rec_pre": 22.370600000000003,
+            "rec_run": 591.1553,
+            "total": 774.1736999999999
+          },
+          "hot_min": {
+            "det_post": 1.2193,
+            "det_pre": 45.809200000000004,
+            "det_run": 76.73389999999999,
+            "rec_pre": 22.156399999999994,
+            "rec_run": 582.5688999999999,
+            "total": 760.0591
+          },
+          "lines": 24,
+          "mode": "detect",
+          "name": "fullscreen-doc",
+          "ref_lines": 24,
+          "text": [
+            "TransLay Notes",
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 × 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved.",
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+            "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+            "(注意：管理员权限运行的窗口里，快捷键可能无效)",
+            "設定を保存しました。",
+            "フアイルが見つかりません。もう一度お試しください。",
+            "東京都千代田区丸の内一丁目 2-1",
+            "次へ進むには「同意する」を押してください。",
+            "Settings",
+            "Language: English → Chinese",
+            "Engine: Local"
+          ],
+          "width": 3200
+        },
+        {
+          "cer": 0.05113636363636364,
+          "cold_ms": {
+            "det_post": 1.103,
+            "det_pre": 18.7548,
+            "det_run": 72.12689999999999,
+            "rec_pre": 17.592500000000005,
+            "rec_run": 639.2018999999999,
+            "total": 775.7185
+          },
+          "height": 1080,
+          "hot_median": {
+            "det_post": 0.9856999999999999,
+            "det_pre": 19.751,
+            "det_run": 67.45819999999999,
+            "rec_pre": 17.736999999999995,
+            "rec_run": 631.148,
+            "total": 766.068
+          },
+          "hot_min": {
+            "det_post": 0.9226,
+            "det_pre": 19.1715,
+            "det_run": 66.67320000000001,
+            "rec_pre": 16.912400000000005,
+            "rec_run": 623.3874000000001,
+            "total": 755.1086
+          },
+          "lines": 33,
+          "mode": "detect",
+          "name": "fullscreen-ui-1x",
+          "ref_lines": 30,
+          "text": [
+            "File",
+            "Edit",
+            "Selection View Go Run",
+            "Terminal",
+            "Help",
+            "EXPLORER",
+            "pub fn capture_all() -> Result<Vec<Capture> {",
+            "src",
+            "let factory: IDxGIFactory1 = unsafe { CreateDxGIFactory1()?};",
+            "capture.rs",
+            "let mut out = Vec::new();",
+            "overlay,.rs",
+            "for adapter in adapters(&factory) {",
+            "app.rs",
+            "// skip outputs that fail and keep the rest",
+            "clipboard.rs",
+            "Cargo.toml",
+            "README.md",
+            "Desktop duplication returns the most recent frame in under a milliecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+            "Problems Output Debug Console Terminal",
+            "warning: unused variable: 'scale (crates/ocr/src/det.rs:42)",
+            "Ln 42, CoI 17",
+            "Spaces: 4 UTF-8 CRLF Rust",
+            "Ln 1, Col 1"
+          ],
+          "width": 1920
+        }
+      ],
+      "cer_mean": 0.007424455609137473,
+      "det_max": 960,
+      "hot_median_sum_ms": 3053.4053999999996,
+      "load_ms": {
+        "det": 52.9125,
+        "rec": 139.4293
+      },
+      "memory_mb": {
+        "private": 292.96484375,
+        "working_set": 252.93359375
+      },
+      "spin": false,
+      "threads": 8
+    },
+    {
+      "backend": "cpu",
+      "cases": [
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.3881,
+            "det_pre": 1.1592,
+            "det_run": 21.9654,
+            "rec_pre": 1.046,
+            "rec_run": 36.5221,
+            "total": 62.4182
+          },
+          "height": 240,
+          "hot_median": {
+            "det_post": 0.41409999999999997,
+            "det_pre": 1.2252,
+            "det_run": 21.0021,
+            "rec_pre": 1.1166,
+            "rec_run": 35.990899999999996,
+            "total": 60.882
+          },
+          "hot_min": {
+            "det_post": 0.3682,
+            "det_pre": 1.0866,
+            "det_run": 19.945500000000003,
+            "rec_pre": 1.0367,
+            "rec_run": 34.9661,
+            "total": 60.0144
+          },
+          "lines": 2,
+          "mode": "detect",
+          "name": "en-dark-2line",
+          "ref_lines": 2,
+          "text": [
+            "Welcome to our website",
+            "Please choose a language"
+          ],
+          "width": 700
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.5035999999999999,
+            "det_pre": 1.8075999999999999,
+            "det_run": 31.769899999999996,
+            "rec_pre": 1.8017,
+            "rec_run": 63.652899999999995,
+            "total": 101.9898
+          },
+          "height": 320,
+          "hot_median": {
+            "det_post": 0.5680999999999999,
+            "det_pre": 1.925,
+            "det_run": 30.7075,
+            "rec_pre": 1.8368,
+            "rec_run": 63.1465,
+            "total": 100.42909999999999
+          },
+          "hot_min": {
+            "det_post": 0.494,
+            "det_pre": 1.8519,
+            "det_run": 29.7715,
+            "rec_pre": 1.7757,
+            "rec_run": 62.3395,
+            "total": 98.7992
+          },
+          "lines": 4,
+          "mode": "detect",
+          "name": "mixed-4line",
+          "ref_lines": 4,
+          "text": [
+            "Local OCR 2026",
+            "你好，世界 Hello World",
+            "東京駅から京都へ",
+            "Read more on page 15"
+          ],
+          "width": 820
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.8162,
+            "det_pre": 2.7764,
+            "det_run": 53.8677,
+            "rec_pre": 4.9031,
+            "rec_run": 145.1102,
+            "total": 213.9736
+          },
+          "height": 400,
+          "hot_median": {
+            "det_post": 0.8114,
+            "det_pre": 2.9032,
+            "det_run": 52.7857,
+            "rec_pre": 5.4708000000000006,
+            "rec_run": 148.0385,
+            "total": 218.3998
+          },
+          "hot_min": {
+            "det_post": 0.768,
+            "det_pre": 2.7867,
+            "det_run": 52.202600000000004,
+            "rec_pre": 4.8789,
+            "rec_run": 142.3713,
+            "total": 212.85840000000002
+          },
+          "lines": 7,
+          "mode": "detect",
+          "name": "dense-7line",
+          "ref_lines": 7,
+          "text": [
+            "Chapter 3. Reading a graph",
+            "Horizontal axis: time in seconds",
+            "Vertical axis: distance in metres",
+            "Check the labels before comparing values.",
+            "The line rises between 12 and 14 seconds.",
+            "What is the average speed?",
+            "Select an answer to continue."
+          ],
+          "width": 1024
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.2179,
+            "det_pre": 0.8664999999999999,
+            "det_run": 13.573500000000001,
+            "rec_pre": 0.6768,
+            "rec_run": 28.652900000000002,
+            "total": 45.067299999999996
+          },
+          "height": 200,
+          "hot_median": {
+            "det_post": 0.20900000000000002,
+            "det_pre": 0.7178,
+            "det_run": 13.42,
+            "rec_pre": 0.6931999999999999,
+            "rec_run": 29.3245,
+            "total": 45.425
+          },
+          "hot_min": {
+            "det_post": 0.2016,
+            "det_pre": 0.6629,
+            "det_run": 13.2834,
+            "rec_pre": 0.6644000000000001,
+            "rec_run": 28.3979,
+            "total": 44.2769
+          },
+          "lines": 2,
+          "mode": "detect",
+          "name": "short-2line",
+          "ref_lines": 2,
+          "text": [
+            "Account settings",
+            "Save changes"
+          ],
+          "width": 480
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 1.7937999999999998,
+            "det_pre": 4.866,
+            "det_run": 95.0734,
+            "rec_pre": 7.5951,
+            "rec_run": 186.5361,
+            "total": 305.53540000000004
+          },
+          "height": 440,
+          "hot_median": {
+            "det_post": 1.736,
+            "det_pre": 4.589,
+            "det_run": 92.06649999999999,
+            "rec_pre": 7.6976,
+            "rec_run": 186.3963,
+            "total": 301.214
+          },
+          "hot_min": {
+            "det_post": 1.6863,
+            "det_pre": 4.4276,
+            "det_run": 90.35719999999999,
+            "rec_pre": 7.3006,
+            "rec_run": 182.1841,
+            "total": 299.8914
+          },
+          "lines": 6,
+          "mode": "detect",
+          "name": "zh-article",
+          "ref_lines": 6,
+          "text": [
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+            "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+            "(注意：管理员权限运行的窗口里，快捷键可能无效)"
+          ],
+          "width": 1520
+        },
+        {
+          "cer": 0.0017730496453900709,
+          "cold_ms": {
+            "det_post": 3.8022,
+            "det_pre": 7.764,
+            "det_run": 149.1103,
+            "rec_pre": 15.548999999999998,
+            "rec_run": 352.2101,
+            "total": 546.9904
+          },
+          "height": 620,
+          "hot_median": {
+            "det_post": 3.2106,
+            "det_pre": 7.3216,
+            "det_run": 146.9856,
+            "rec_pre": 15.385900000000001,
+            "rec_run": 345.0063999999999,
+            "total": 536.826
+          },
+          "hot_min": {
+            "det_post": 3.0593,
+            "det_pre": 6.4510000000000005,
+            "det_run": 145.2504,
+            "rec_pre": 14.341200000000002,
+            "rec_run": 342.0491,
+            "total": 532.4586999999999
+          },
+          "lines": 10,
+          "mode": "detect",
+          "name": "en-article",
+          "ref_lines": 10,
+          "text": [
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 × 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved."
+          ],
+          "width": 1600
+        },
+        {
+          "cer": 0.013888888888888888,
+          "cold_ms": {
+            "det_post": 0.9699,
+            "det_pre": 2.7191,
+            "det_run": 44.3874,
+            "rec_pre": 3.4575,
+            "rec_run": 80.2003,
+            "total": 135.4148
+          },
+          "height": 300,
+          "hot_median": {
+            "det_post": 0.8271,
+            "det_pre": 2.4168000000000003,
+            "det_run": 43.836600000000004,
+            "rec_pre": 2.7163,
+            "rec_run": 81.9556,
+            "total": 136.075
+          },
+          "hot_min": {
+            "det_post": 0.7822,
+            "det_pre": 2.3752,
+            "det_run": 43.5192,
+            "rec_pre": 2.6207,
+            "rec_run": 80.0918,
+            "total": 133.1724
+          },
+          "lines": 4,
+          "mode": "detect",
+          "name": "ja-text",
+          "ref_lines": 4,
+          "text": [
+            "設定を保存しました。",
+            "フアイルが見つかりません。もう一度お試しください。",
+            "東京都千代田区丸の内一丁目2-1",
+            "次へ進むには「同意する」を押してください。"
+          ],
+          "width": 1120
+        },
+        {
+          "cer": 0.006060606060606061,
+          "cold_ms": {
+            "det_post": 0.299,
+            "det_pre": 0.9552,
+            "det_run": 18.5628,
+            "rec_pre": 4.1976,
+            "rec_run": 201.59660000000002,
+            "total": 233.45270000000002
+          },
+          "height": 260,
+          "hot_median": {
+            "det_post": 0.3355,
+            "det_pre": 1.1103,
+            "det_run": 20.2167,
+            "rec_pre": 3.9338,
+            "rec_run": 199.2057,
+            "total": 232.4797
+          },
+          "hot_min": {
+            "det_post": 0.2919,
+            "det_pre": 1.017,
+            "det_run": 18.0962,
+            "rec_pre": 3.8808,
+            "rec_run": 196.3521,
+            "total": 227.2607
+          },
+          "lines": 12,
+          "mode": "detect",
+          "name": "ui-small",
+          "ref_lines": 7,
+          "text": [
+            "File",
+            "Edit View Help",
+            "Save the current document before closing?",
+            "Your changes will be lost if you don't save them.",
+            "□ Do not ask me again",
+            "Save",
+            "Don't Save",
+            "Cancel",
+            "Last saved 5 minutes ago",
+            "Ln 12, Col 48",
+            "UTF-8",
+            "100%"
+          ],
+          "width": 520
+        },
+        {
+          "cer": 0.0,
+          "cold_ms": {
+            "det_post": 0.34099999999999997,
+            "det_pre": 0.6827,
+            "det_run": 14.7975,
+            "rec_pre": 1.1177,
+            "rec_run": 28.3296,
+            "total": 46.6839
+          },
+          "height": 72,
+          "hot_median": {
+            "det_post": 0.34049999999999997,
+            "det_pre": 0.7121999999999999,
+            "det_run": 14.761899999999999,
+            "rec_pre": 1.1318,
+            "rec_run": 31.079099999999997,
+            "total": 50.7027
+          },
+          "hot_min": {
+            "det_post": 0.3256,
+            "det_pre": 0.6716,
+            "det_run": 14.3976,
+            "rec_pre": 1.1145,
+            "rec_run": 29.043200000000002,
+            "total": 47.0255
+          },
+          "lines": 1,
+          "mode": "detect",
+          "name": "single-line",
+          "ref_lines": 1,
+          "text": [
+            "The quick brown fox jumps over the lazy dog 0123456789"
+          ],
+          "width": 1240
+        },
+        {
+          "cer": 0.0023584905660377358,
+          "cold_ms": {
+            "det_post": 5.0081,
+            "det_pre": 107.1544,
+            "det_run": 380.71250000000003,
+            "rec_pre": 25.352999999999998,
+            "rec_run": 650.1597999999999,
+            "total": 1201.8181000000002
+          },
+          "height": 2000,
+          "hot_median": {
+            "det_post": 4.8766,
+            "det_pre": 107.53999999999999,
+            "det_run": 387.10179999999997,
+            "rec_pre": 28.973499999999998,
+            "rec_run": 677.4734000000002,
+            "total": 1236.6561
+          },
+          "hot_min": {
+            "det_post": 4.8034,
+            "det_pre": 99.6523,
+            "det_run": 370.89119999999997,
+            "rec_pre": 26.4669,
+            "rec_run": 665.1423,
+            "total": 1202.7095000000002
+          },
+          "lines": 24,
+          "mode": "detect",
+          "name": "fullscreen-doc",
+          "ref_lines": 24,
+          "text": [
+            "TransLay Notes",
+            "Desktop duplication returns the most recent frame in under a millisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "Results are merged into paragraphs before translation; see Section 4.2.",
+            "Measured on a Ryzen 7 6800H: 3200 × 2000 at 90 Hz, Windows 11 Pro.",
+            "Questions? Email support or open an issue on the project page.",
+            "Version 0.1.0 (build 2026-12-16) - all rights reserved.",
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+            "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+            "(注意：管理员权限运行的窗口里，快捷键可能无效)",
+            "設定を保存しました。",
+            "フアイルが見つかりません。もう一度お試しください。",
+            "東京都千代田区丸の内一丁目 2-1",
+            "次へ進むには「同意する」を押してください。",
+            "Settings",
+            "Language: English → Chinese",
+            "Engine: Local"
+          ],
+          "width": 3200
+        },
+        {
+          "cer": 0.04318181818181818,
+          "cold_ms": {
+            "det_post": 4.9369000000000005,
+            "det_pre": 13.370999999999999,
+            "det_run": 336.4184,
+            "rec_pre": 26.4619,
+            "rec_run": 834.2758000000001,
+            "total": 1253.0405
+          },
+          "height": 1080,
+          "hot_median": {
+            "det_post": 3.8921,
+            "det_pre": 14.251,
+            "det_run": 336.4861,
+            "rec_pre": 24.276900000000005,
+            "rec_run": 814.1546000000002,
+            "total": 1227.5701999999999
+          },
+          "hot_min": {
+            "det_post": 3.7596000000000003,
+            "det_pre": 13.2665,
+            "det_run": 332.3301,
+            "rec_pre": 23.1193,
+            "rec_run": 807.5148000000002,
+            "total": 1221.0157
+          },
+          "lines": 39,
+          "mode": "detect",
+          "name": "fullscreen-ui-1x",
+          "ref_lines": 30,
+          "text": [
+            "File",
+            "Edit",
+            "Selection",
+            "View",
+            "Go",
+            "Run",
+            "Terminal",
+            "Help",
+            "EXPLORER",
+            "pub fn capture_all() -> Result<Vec<Capture>> {",
+            "src",
+            "let factory: IDxGIFactory1 = unsafe { CreateDxGIFactory1()? };",
+            "capture.rs",
+            "let mut out = Vec::new();",
+            "overlay.rs",
+            "for adapter in adapters(&factory) {",
+            "app.rs",
+            "// skip outputs that fail and keep the rest",
+            "clipboard.rs",
+            "}",
+            "1",
+            "Cargo.toml",
+            "README.md",
+            "Desktop duplication returns the most recent frame in under a milisecond.",
+            "The overlay window is created at startup and simply shown on demand,",
+            "which keeps the popup latency close to two display refresh intervals.",
+            "Text detection uses a differentiable binarization network (DBNet).",
+            "Each detected line is cropped, resized to a height of 48 pixels, and",
+            "passed to the recognizer, which emits one character per time step.",
+            "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+            "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+            "如果需要更准确的译文，可以在设置里开启在线翻译。",
+            "支持中文、英文和日文混排，也能识别表格里的数字2026.12。",
+            "Problems Output Debug Console Terminal",
+            "warning: unused variable: 'scale' (crates/ocr/src/det.rs:42)",
+            "Ln 42, Col 17",
+            "Spaces: 4 UTF-8 CRLF Rust",
+            "main",
+            "Ln 1, Col 1"
+          ],
+          "width": 1920
+        }
+      ],
+      "cer_mean": 0.006114804849340085,
+      "det_max": 1920,
+      "hot_median_sum_ms": 4146.6596,
+      "load_ms": {
+        "det": 48.7637,
+        "rec": 137.2074
+      },
+      "memory_mb": {
+        "private": 690.38671875,
+        "working_set": 562.79296875
+      },
+      "spin": false,
+      "threads": 8
+    }
+  ],
+  "runs": 5
+}

@@ -1,0 +1,209 @@
+[
+  {
+    "name": "en-dark-2line",
+    "image": "images/en-dark-2line.png",
+    "width": 700,
+    "height": 240,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "Welcome to our website",
+      "Please choose a language"
+    ]
+  },
+  {
+    "name": "mixed-4line",
+    "image": "images/mixed-4line.png",
+    "width": 820,
+    "height": 320,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "Local OCR 2026",
+      "你好，世界 Hello World",
+      "東京駅から京都へ",
+      "Read more on page 15"
+    ]
+  },
+  {
+    "name": "dense-7line",
+    "image": "images/dense-7line.png",
+    "width": 1024,
+    "height": 400,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "Chapter 3. Reading a graph",
+      "Horizontal axis: time in seconds",
+      "Vertical axis: distance in metres",
+      "Check the labels before comparing values.",
+      "The line rises between 12 and 14 seconds.",
+      "What is the average speed?",
+      "Select an answer to continue."
+    ]
+  },
+  {
+    "name": "short-2line",
+    "image": "images/short-2line.png",
+    "width": 480,
+    "height": 200,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "Account settings",
+      "Save changes"
+    ]
+  },
+  {
+    "name": "zh-article",
+    "image": "images/zh-article.png",
+    "width": 1520,
+    "height": 440,
+    "scale": 2,
+    "single": false,
+    "lines": [
+      "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+      "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+      "如果需要更准确的译文，可以在设置里开启在线翻译。",
+      "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+      "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+      "（注意：管理员权限运行的窗口里，快捷键可能无效）"
+    ]
+  },
+  {
+    "name": "en-article",
+    "image": "images/en-article.png",
+    "width": 1600,
+    "height": 620,
+    "scale": 2,
+    "single": false,
+    "lines": [
+      "Desktop duplication returns the most recent frame in under a millisecond.",
+      "The overlay window is created at startup and simply shown on demand,",
+      "which keeps the popup latency close to two display refresh intervals.",
+      "Text detection uses a differentiable binarization network (DBNet).",
+      "Each detected line is cropped, resized to a height of 48 pixels, and",
+      "passed to the recognizer, which emits one character per time step.",
+      "Results are merged into paragraphs before translation; see Section 4.2.",
+      "Measured on a Ryzen 7 6800H: 3200 x 2000 at 90 Hz, Windows 11 Pro.",
+      "Questions? Email support or open an issue on the project page.",
+      "Version 0.1.0 (build 2026-12-16) - all rights reserved."
+    ]
+  },
+  {
+    "name": "ja-text",
+    "image": "images/ja-text.png",
+    "width": 1120,
+    "height": 300,
+    "scale": 2,
+    "single": false,
+    "lines": [
+      "設定を保存しました。",
+      "ファイルが見つかりません。もう一度お試しください。",
+      "東京都千代田区丸の内一丁目 2-1",
+      "次へ進むには「同意する」を押してください。"
+    ]
+  },
+  {
+    "name": "ui-small",
+    "image": "images/ui-small.png",
+    "width": 520,
+    "height": 260,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "File Edit View Help",
+      "Save the current document before closing?",
+      "Your changes will be lost if you don't save them.",
+      "Do not ask me again",
+      "Save Don't Save Cancel",
+      "Last saved 5 minutes ago",
+      "Ln 12, Col 48 UTF-8 100%"
+    ]
+  },
+  {
+    "name": "single-line",
+    "image": "images/single-line.png",
+    "width": 1240,
+    "height": 72,
+    "scale": 2,
+    "single": true,
+    "lines": [
+      "The quick brown fox jumps over the lazy dog 0123456789"
+    ]
+  },
+  {
+    "name": "fullscreen-doc",
+    "image": "images/fullscreen-doc.png",
+    "width": 3200,
+    "height": 2000,
+    "scale": 2,
+    "single": false,
+    "lines": [
+      "TransLay Notes",
+      "Desktop duplication returns the most recent frame in under a millisecond.",
+      "The overlay window is created at startup and simply shown on demand,",
+      "which keeps the popup latency close to two display refresh intervals.",
+      "Text detection uses a differentiable binarization network (DBNet).",
+      "Each detected line is cropped, resized to a height of 48 pixels, and",
+      "passed to the recognizer, which emits one character per time step.",
+      "Results are merged into paragraphs before translation; see Section 4.2.",
+      "Measured on a Ryzen 7 6800H: 3200 x 2000 at 90 Hz, Windows 11 Pro.",
+      "Questions? Email support or open an issue on the project page.",
+      "Version 0.1.0 (build 2026-12-16) - all rights reserved.",
+      "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+      "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+      "如果需要更准确的译文，可以在设置里开启在线翻译。",
+      "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+      "快捷键是 Win+Shift+A，按 Esc 取消截图。",
+      "（注意：管理员权限运行的窗口里，快捷键可能无效）",
+      "設定を保存しました。",
+      "ファイルが見つかりません。もう一度お試しください。",
+      "東京都千代田区丸の内一丁目 2-1",
+      "次へ進むには「同意する」を押してください。",
+      "Settings",
+      "Language: English → Chinese",
+      "Engine: Local"
+    ]
+  },
+  {
+    "name": "fullscreen-ui-1x",
+    "image": "images/fullscreen-ui-1x.png",
+    "width": 1920,
+    "height": 1080,
+    "scale": 1,
+    "single": false,
+    "lines": [
+      "File Edit Selection View Go Run Terminal Help",
+      "EXPLORER",
+      "pub fn capture_all() -> Result<Vec<Capture>> {",
+      "src     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };",
+      "    let mut out = Vec::new();",
+      "capture.rs",
+      "    for adapter in adapters(&factory) {",
+      "overlay.rs",
+      "        // Skip outputs that fail and keep the rest",
+      "app.rs",
+      "    }",
+      "clipboard.rs",
+      "}",
+      "Cargo.toml",
+      "README.md",
+      "Desktop duplication returns the most recent frame in under a millisecond.",
+      "The overlay window is created at startup and simply shown on demand,",
+      "which keeps the popup latency close to two display refresh intervals.",
+      "Text detection uses a differentiable binarization network (DBNet).",
+      "Each detected line is cropped, resized to a height of 48 pixels, and",
+      "passed to the recognizer, which emits one character per time step.",
+      "本地文字识别不需要联网，截图后在几十毫秒内给出结果。",
+      "翻译模型同样运行在本机，隐私数据不会离开你的电脑。",
+      "如果需要更准确的译文，可以在设置里开启在线翻译。",
+      "支持中文、英文和日文混排，也能识别表格里的数字 2026.12。",
+      "Problems  Output  Debug Console  Terminal",
+      "warning: unused variable: `scale` (crates/ocr/src/det.rs:42)",
+      "Ln 42, Col 17",
+      "Spaces: 4  UTF-8  CRLF  Rust",
+      "main Ln 1, Col 1"
+    ]
+  }
+]
