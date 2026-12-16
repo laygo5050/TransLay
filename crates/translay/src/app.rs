@@ -5,17 +5,21 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, Result, w};
+use windows::core::{Error, HSTRING, Owned, Result, w};
 
 use crate::hotkey::Hotkey;
 use crate::overlay::Overlay;
+use crate::tray::{ID_CAPTURE, ID_EXIT, Tray, TrayEvent};
 
 /// 低级键盘钩子线程发给主窗口的"热键按下"消息。
 pub const WM_APP_HOTKEY: u32 = WM_APP + 1;
+/// 托盘图标的回调消息。
+pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
@@ -25,6 +29,7 @@ pub struct App {
     /// 显示器变化后重建失败时为 None，下次按热键再试。
     pub overlay: Option<Overlay>,
     _hotkey: Hotkey,
+    tray: Option<Tray>,
 }
 
 thread_local! {
@@ -38,6 +43,20 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 pub fn run() -> Result<()> {
+    // 必须最先做。句柄留到 run 结束，一关就允许再启动一个。
+    let _instance = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let handle = Owned::new(CreateMutexW(
+            None,
+            false,
+            w!("Local\\TransLay.SingleInstance"),
+        )?);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            eprintln!("[app] already running");
+            return Ok(());
+        }
+        handle
+    };
     let t0 = Instant::now();
     unsafe {
         // 每个显示器独立 DPI：窗口坐标、鼠标坐标和截屏纹理都是物理像素，一一对应
@@ -46,6 +65,7 @@ pub fn run() -> Result<()> {
         let main = create_main_window(hinst)?;
         let overlay = Overlay::new(hinst)?;
         let hotkey = Hotkey::install(main)?;
+        let tray = Tray::new(main);
         eprintln!(
             "[app] ready in {:.1}ms, hotkey via {}",
             t0.elapsed().as_secs_f64() * 1000.0,
@@ -57,6 +77,7 @@ pub fn run() -> Result<()> {
                 main,
                 overlay: Some(overlay),
                 _hotkey: hotkey,
+                tray: Some(tray),
             })
         });
 
@@ -108,6 +129,46 @@ impl App {
             Err(e) => eprintln!("[app] rebuild overlay failed: {e}"),
         }
     }
+
+    /// 左键和「截图」走 on_hotkey。右键把主窗口和坐标交回去再弹菜单，
+    /// 不然菜单命令进来时还拿着 App 的借用。
+    fn on_tray(&mut self, wparam: WPARAM, lparam: LPARAM) -> Option<(HWND, i32, i32)> {
+        match self.tray.as_ref()?.on_message(wparam, lparam)? {
+            TrayEvent::Capture => {
+                self.on_hotkey();
+                None
+            }
+            TrayEvent::Menu(x, y) => Some((self.main, x, y)),
+        }
+    }
+
+    fn on_command(&mut self, wparam: WPARAM) -> bool {
+        match wparam.0 as u16 as u32 {
+            ID_CAPTURE => {
+                self.on_hotkey();
+                true
+            }
+            ID_EXIT => {
+                unsafe { PostQuitMessage(0) };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_taskbar_created(&mut self, msg: u32) -> bool {
+        if !self
+            .tray
+            .as_ref()
+            .is_some_and(|t| t.is_taskbar_created(msg))
+        {
+            return false;
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.add();
+        }
+        true
+    }
 }
 
 unsafe fn create_main_window(hinst: HINSTANCE) -> Result<HWND> {
@@ -146,10 +207,18 @@ unsafe extern "system" fn main_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APP_TRAY {
+        let menu_at = with_app(|app| app.on_tray(wparam, lparam)).flatten();
+        if let Some((owner, x, y)) = menu_at {
+            Tray::popup_menu(owner, x, y);
+        }
+        return LRESULT(0);
+    }
     let handled = match msg {
         WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
         WM_DISPLAYCHANGE => with_app(|app| app.rebuild_overlay()),
-        _ => None,
+        WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),
+        _ => with_app(|app| app.on_taskbar_created(msg).then_some(())).flatten(),
     };
     match handled {
         Some(()) => LRESULT(0),

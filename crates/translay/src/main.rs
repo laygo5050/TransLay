@@ -8,6 +8,7 @@ mod capture;
 mod clipboard;
 mod hotkey;
 mod overlay;
+mod tray;
 
 fn main() {
     if let Err(e) = app::run() {
