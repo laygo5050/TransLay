@@ -9,6 +9,7 @@
 //! 按键到屏幕出现画面的时间（60Hz 屏实测中位数约 20ms）主要取决于 DWM 在哪次刷新合成，
 //! 再压缩程序内的耗时也不会更早出现，见 docs/ARCHITECTURE.md 的"性能实测"。
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
@@ -23,7 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Interface, PCSTR, PCWSTR, Result, s, w};
 
+use crate::board::Board;
 use crate::capture::{self, Capture, Image};
+use crate::gfx::Gfx;
+use crate::toolbar::{Toolbar, ToolbarCmd, TranslateState};
+use crate::worker::{Outcome, Paragraph};
 
 const CLASS: PCWSTR = w!("TransLay.Overlay");
 /// 选区外画面的亮度系数，和原型一致。
@@ -87,10 +92,20 @@ enum Sel {
     Done(RECT),
 }
 
-/// 框选后按 T：收起遮罩并把选区图片交给主窗口去识别翻译。
+/// 框选后按 T 或点「翻译」：遮罩不收，把选区图片交给主窗口去识别翻译。
 pub struct TranslateRequest {
     pub rect: RECT,
     pub image: Image,
+    /// 选区右下角所在屏幕的 DPI。
+    pub dpi: u32,
+}
+
+/// 一次翻译进行到哪一步。Busy 里的 0 表示主窗口还没分配 id。
+enum Phase {
+    Idle,
+    Busy(u64),
+    Done { original: bool },
+    Failed,
 }
 
 pub struct Overlay {
@@ -104,6 +119,18 @@ pub struct Overlay {
     request: Option<TranslateRequest>,
     /// 按下 T 的时刻，主窗口用来记从按键到译文显示的耗时。
     request_at: Option<Instant>,
+    /// 主线程共用的 Direct2D 工厂。按钮栏、画布、提示各持一份引用，这里留着是这份工厂的所有者。
+    #[allow(dead_code)]
+    gfx: Rc<Gfx>,
+    toolbar: Toolbar,
+    board: Board,
+    phase: Phase,
+    /// 点翻译时留下的原图，用来和译文切换。
+    original: Option<Image>,
+    /// 译文图，以及每段有译文用译文、否则原文、段与段之间换行的文字。
+    translated: Option<(Image, String)>,
+    /// 保存：收起遮罩前合成好的图，主窗口拿去弹对话框。
+    to_save: Option<Image>,
 }
 
 /// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
@@ -147,6 +174,14 @@ impl Overlay {
         if screens.is_empty() {
             return Err(last_err.unwrap_or_else(|| E_FAIL.into()));
         }
+        let t_gfx = Instant::now();
+        let gfx = Rc::new(Gfx::new()?);
+        eprintln!(
+            "[overlay] gfx in {:.1}ms",
+            t_gfx.elapsed().as_secs_f64() * 1000.0
+        );
+        let toolbar = Toolbar::new(hinst, gfx.clone())?;
+        let board = Board::new(hinst, gfx.clone())?;
         let mut bounds = screens[0].cap.rect;
         for s in &screens {
             let r = s.cap.rect;
@@ -172,6 +207,13 @@ impl Overlay {
             visible: false,
             request: None,
             request_at: None,
+            gfx,
+            toolbar,
+            board,
+            phase: Phase::Idle,
+            original: None,
+            translated: None,
+            to_save: None,
         })
     }
 
@@ -247,7 +289,13 @@ impl Overlay {
     }
 
     pub fn hide(&mut self) {
+        self.toolbar.hide();
+        self.board.hide();
+        self.phase = Phase::Idle;
+        self.original = None;
+        self.translated = None;
         if !self.visible {
+            self.sel = Sel::None;
             return;
         }
         unsafe {
@@ -283,14 +331,21 @@ impl Overlay {
         );
         match msg {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                // 双击选区内部 = 确认；其他位置的双击当成一次新的按下
+                // 译文已经盖在选区上：选区锁定，点哪里都不开始新的框选。
+                // 选区上的双击由画布收到，这里是选区外面。
+                if self.board.is_visible() {
+                    return Some(LRESULT(0));
+                }
+                // 双击选区内部 = 复制；其他位置的双击当成一次新的按下
                 if msg == WM_LBUTTONDBLCLK
                     && let Sel::Done(r) = self.sel
                     && contains(r, pt)
                 {
-                    self.confirm();
+                    self.copy_image();
                     return Some(LRESULT(0));
                 }
+                self.drop_translation();
+                self.toolbar.hide();
                 self.sel = Sel::Dragging {
                     anchor: pt,
                     cur: pt,
@@ -318,22 +373,46 @@ impl Overlay {
                         _ => Sel::None,
                     };
                     self.render();
+                    if let Sel::Done(r) = self.sel {
+                        self.show_toolbar(r);
+                    }
                 }
             }
             WM_RBUTTONUP => {
+                // 已经翻译过：右键不清选区，也不收起。
+                if self.board.is_visible() {
+                    return Some(LRESULT(0));
+                }
                 if self.sel == Sel::None {
                     self.hide();
                 } else {
+                    self.drop_translation();
+                    self.toolbar.hide();
                     self.sel = Sel::None;
                     self.render();
                 }
             }
-            WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
-                VK_ESCAPE => self.hide(),
-                VK_RETURN => self.confirm(),
-                VK_T => self.translate(),
-                _ => {}
-            },
+            WM_KEYDOWN => {
+                if key_repeat(lparam) {
+                    return Some(LRESULT(0));
+                }
+                let vk = VIRTUAL_KEY(wparam.0 as u16);
+                let ctrl = key_down(VK_CONTROL);
+                let shift = key_down(VK_SHIFT);
+                match vk {
+                    VK_ESCAPE => self.hide(),
+                    VK_RETURN => self.copy_image(),
+                    VK_T if !ctrl => {
+                        if matches!(self.phase, Phase::Idle | Phase::Failed) {
+                            self.translate();
+                        }
+                    }
+                    VK_C if ctrl && shift => self.copy_text(),
+                    VK_C if ctrl => self.copy_image(),
+                    VK_S if ctrl => self.begin_save(),
+                    _ => {}
+                }
+            }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             // 不按系统建议改窗口大小：遮罩始终和屏幕一样大，边框宽度在弹出时按新 DPI 算
             WM_DPICHANGED => {}
@@ -342,43 +421,210 @@ impl Overlay {
         Some(LRESULT(0))
     }
 
-    /// 确认选区：收起遮罩，把选区图片复制到剪贴板。
-    fn confirm(&mut self) {
+    /// 按钮栏的点击。选区还没定下来时什么也不做。
+    pub fn command(&mut self, cmd: ToolbarCmd) {
+        if !matches!(self.sel, Sel::Done(_)) {
+            return;
+        }
+        match cmd {
+            ToolbarCmd::Translate => self.translate(),
+            ToolbarCmd::Copy => self.copy_image(),
+            ToolbarCmd::CopyText => self.copy_text(),
+            ToolbarCmd::Save => self.begin_save(),
+            ToolbarCmd::Close => self.hide(),
+            // 绘图工具和撤销的样子由按钮栏自己切换，功能在 0010。
+            ToolbarCmd::Tool(_) | ToolbarCmd::Undo => {}
+        }
+    }
+
+    /// 画布上的双击，和回车一样：复制当前画面然后收起。
+    pub(crate) fn on_board_copy(&mut self) {
+        self.copy_image();
+    }
+
+    pub(crate) fn paint_board(&mut self, hwnd: HWND) -> bool {
+        self.board.paint(hwnd)
+    }
+
+    /// 主窗口分配好请求 id 之后调用。id 对不上的结果会被丢掉。
+    pub fn set_pending(&mut self, id: u64) {
+        if matches!(self.phase, Phase::Busy(_)) {
+            self.phase = Phase::Busy(id);
+        }
+    }
+
+    /// 工作线程的结果。遮罩还在、并且正在等这个 id 时才更新画面。
+    pub fn on_outcome(&mut self, outcome: Outcome) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let Phase::Busy(id) = self.phase else {
+            return false;
+        };
+        if id == 0 || outcome.id != id {
+            return false;
+        }
+        let Sel::Done(sel) = self.sel else {
+            return false;
+        };
+        if let Some(image) = outcome.image {
+            let text = joined_text(&outcome.paragraphs);
+            self.board.show(sel, dup_image(&image));
+            self.translated = Some((image, text));
+            self.phase = Phase::Done { original: false };
+            self.toolbar
+                .set_translate(TranslateState::Done { original: false });
+            self.toolbar.raise();
+            true
+        } else {
+            let notice = outcome.notice.unwrap_or_else(|| "翻译失败".to_string());
+            self.phase = Phase::Failed;
+            self.toolbar.set_translate(TranslateState::Failed(notice));
+            true
+        }
+    }
+
+    pub fn take_save(&mut self) -> Option<Image> {
+        self.to_save.take()
+    }
+
+    /// 复制当前画面（画布开着就用合成图，否则读回选区）到剪贴板，然后收起。
+    fn copy_image(&mut self) {
         let Sel::Done(r) = self.sel else { return };
-        // 先收起遮罩，读回像素和写剪贴板放到后面，用户感觉更快
-        self.hide();
         let t = Instant::now();
-        let result = self
-            .read(r)
-            .and_then(|img| crate::clipboard::copy_image(self.screens[0].hwnd, &img));
-        match result {
-            Ok(()) => eprintln!(
-                "[overlay] copied {}x{} in {:.1}ms",
-                r.right - r.left,
-                r.bottom - r.top,
-                t.elapsed().as_secs_f64() * 1000.0
-            ),
+        let image = if self.board.is_visible() {
+            self.board.compose()
+        } else {
+            self.read(r)
+        };
+        let image = match image {
+            Ok(image) => image,
+            Err(e) => {
+                eprintln!("[overlay] copy read failed: {e}");
+                return;
+            }
+        };
+        match crate::clipboard::copy_image(self.screens[0].hwnd, &image) {
+            Ok(()) => {
+                eprintln!(
+                    "[overlay] copied {}x{} in {:.1}ms",
+                    image.width,
+                    image.height,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+                self.hide();
+            }
             Err(e) => eprintln!("[overlay] copy failed: {e}"),
         }
     }
 
-    /// 选区已确定时按 T：先收起遮罩，再读回像素。读失败只记日志。
+    /// 译文文字进剪贴板，然后收起。还没有译文时什么也不做。
+    fn copy_text(&mut self) {
+        let Some((_, text)) = &self.translated else {
+            return;
+        };
+        let text = text.clone();
+        match crate::clipboard::copy_text(self.screens[0].hwnd, &text) {
+            Ok(()) => self.hide(),
+            Err(e) => eprintln!("[overlay] copy text failed: {e}"),
+        }
+    }
+
+    /// 合成图放进待保存槽，收起遮罩。对话框由主窗口在消息外面弹。
+    fn begin_save(&mut self) {
+        let Sel::Done(r) = self.sel else { return };
+        let image = if self.board.is_visible() {
+            self.board.compose()
+        } else {
+            self.read(r)
+        };
+        match image {
+            Ok(image) => {
+                self.to_save = Some(image);
+                self.hide();
+            }
+            Err(e) => eprintln!("[overlay] save read failed: {e}"),
+        }
+    }
+
+    /// 选区已确定、并且空闲或上次失败时：不收起遮罩，读回选区交给主窗口。
+    /// 已经有译文时，这个按钮改成切换原文和译文。
     fn translate(&mut self) {
+        match self.phase {
+            Phase::Done { .. } => {
+                self.toggle_original();
+                return;
+            }
+            Phase::Busy(_) => return,
+            Phase::Idle | Phase::Failed => {}
+        }
         let Sel::Done(r) = self.sel else {
             return;
         };
         let started = Instant::now();
-        self.hide();
         match self.read(r) {
             Ok(image) => {
-                self.request = Some(TranslateRequest { rect: r, image });
+                let dpi = self.dpi_for(r);
+                self.original = Some(dup_image(&image));
+                self.request = Some(TranslateRequest {
+                    rect: r,
+                    image,
+                    dpi,
+                });
                 self.request_at = Some(started);
+                self.phase = Phase::Busy(0);
+                self.toolbar.set_translate(TranslateState::Busy);
             }
             Err(e) => {
                 self.request_at = None;
                 eprintln!("[overlay] translate read failed: {e}");
             }
         }
+    }
+
+    fn toggle_original(&mut self) {
+        let Phase::Done { original } = self.phase else {
+            return;
+        };
+        let Some((translated, _)) = &self.translated else {
+            return;
+        };
+        let Some(orig) = &self.original else {
+            return;
+        };
+        let show_original = !original;
+        let image = if show_original {
+            dup_image(orig)
+        } else {
+            dup_image(translated)
+        };
+        self.board.set_base(image);
+        self.phase = Phase::Done {
+            original: show_original,
+        };
+        self.toolbar.set_translate(TranslateState::Done {
+            original: show_original,
+        });
+    }
+
+    /// 重新框选时丢掉进行中的翻译，迟到的结果对不上 id 就不再画。
+    fn drop_translation(&mut self) {
+        if matches!(self.phase, Phase::Idle) && self.translated.is_none() {
+            return;
+        }
+        self.phase = Phase::Idle;
+        self.original = None;
+        self.translated = None;
+        self.board.hide();
+    }
+
+    fn dpi_for(&self, sel: RECT) -> u32 {
+        let rects: Vec<RECT> = self.screens.iter().map(|s| s.cap.rect).collect();
+        let Some(index) = screen_for_corner(&rects, sel) else {
+            return 96;
+        };
+        let dpi = unsafe { GetDpiForWindow(self.screens[index].hwnd) };
+        if dpi == 0 { 96 } else { dpi }
     }
 
     pub fn take_request(&mut self) -> Option<TranslateRequest> {
@@ -444,6 +690,19 @@ impl Overlay {
                 eprintln!("[overlay] draw failed on {}: {e}", s.cap.name);
             }
         }
+    }
+
+    /// 选区变成 Done 之后，把按钮栏摆到右下角所在的那块屏幕旁边。
+    fn show_toolbar(&mut self, sel: RECT) {
+        let rects: Vec<RECT> = self.screens.iter().map(|s| s.cap.rect).collect();
+        let Some(index) = screen_for_corner(&rects, sel) else {
+            self.toolbar.hide();
+            return;
+        };
+        let screen = self.screens[index].cap.rect;
+        let dpi = unsafe { GetDpiForWindow(self.screens[index].hwnd) };
+        self.toolbar.set_translate(TranslateState::Idle);
+        self.toolbar.show(sel, screen, dpi);
     }
 
     fn screen_at_cursor(&self) -> usize {
@@ -673,6 +932,31 @@ pub(crate) unsafe fn take_focus(hwnd: HWND) -> &'static str {
     }
 }
 
+fn dup_image(img: &Image) -> Image {
+    Image {
+        width: img.width,
+        height: img.height,
+        data: img.data.clone(),
+    }
+}
+
+/// 每段有译文用译文，否则原文，段与段之间换一行。
+fn joined_text(paragraphs: &[Paragraph]) -> String {
+    paragraphs
+        .iter()
+        .map(|p| p.target.as_deref().unwrap_or(p.source.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(i32::from(vk.0)) < 0 }
+}
+
+fn key_repeat(lparam: LPARAM) -> bool {
+    lparam.0 & (1 << 30) != 0
+}
+
 fn contains(r: RECT, (x, y): (i32, i32)) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -684,6 +968,27 @@ fn offset(r: RECT, dx: i32, dy: i32) -> RECT {
         right: r.right + dx,
         bottom: r.bottom + dy,
     }
+}
+
+/// 选区右下角 `(right - 1, bottom - 1)` 落在哪块屏幕上就用哪块。
+/// 落在屏幕之间的空档里时，用和选区重叠面积最大的那块；面积相同留先找到的。
+fn screen_for_corner(screens: &[RECT], sel: RECT) -> Option<usize> {
+    let corner = (sel.right - 1, sel.bottom - 1);
+    if let Some(i) = screens.iter().position(|r| contains(*r, corner)) {
+        return Some(i);
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for (i, screen) in screens.iter().enumerate() {
+        let Some(r) = intersect(sel, *screen) else {
+            continue;
+        };
+        let area =
+            (i64::from(r.right) - i64::from(r.left)) * (i64::from(r.bottom) - i64::from(r.top));
+        if best.is_none_or(|(_, a)| area > a) {
+            best = Some((i, area));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 fn intersect(a: RECT, b: RECT) -> Option<RECT> {
@@ -791,5 +1096,29 @@ mod tests {
         );
         // 只挨着边、没有重叠
         assert_eq!(intersect(rc(0, 0, 10, 10), rc(10, 0, 20, 10)), None);
+    }
+
+    #[test]
+    fn toolbar_screen_follows_bottom_right() {
+        let screens = [rc(0, 0, 1920, 1080), rc(1920, 0, 4480, 1440)];
+        // 大部分面积在第一块，右下角在第二块。
+        assert_eq!(
+            screen_for_corner(&screens, rc(1800, 100, 2000, 400)),
+            Some(1)
+        );
+        // 右下角刚好是第一块屏幕的最后一个像素。
+        assert_eq!(screen_for_corner(&screens, rc(90, 10, 1920, 50)), Some(0));
+        assert_eq!(screen_for_corner(&screens, rc(90, 10, 1921, 50)), Some(1));
+    }
+
+    #[test]
+    fn toolbar_screen_uses_largest_overlap() {
+        // 右下角落在较矮的那块屏幕下方的空档里。
+        let screens = [rc(0, 0, 100, 100), rc(100, 0, 250, 80)];
+        assert_eq!(screen_for_corner(&screens, rc(50, 10, 200, 90)), Some(1));
+        // 重叠面积相同，留先找到的。
+        let tied = [rc(0, 0, 50, 80), rc(100, 0, 150, 80)];
+        assert_eq!(screen_for_corner(&tied, rc(0, 0, 150, 200)), Some(0));
+        assert_eq!(screen_for_corner(&screens, rc(400, 400, 500, 500)), None);
     }
 }

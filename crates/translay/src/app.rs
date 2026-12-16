@@ -4,26 +4,31 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     ProcessPowerThrottling, SetProcessInformation,
 };
+use windows::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_ESCAPE,
-};
+use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, Owned, Result, w};
+use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result, w};
 
+use crate::capture::Image;
 use crate::hotkey::Hotkey;
 use crate::overlay::{Overlay, TranslateRequest};
-use crate::result::ResultWindow;
+use crate::toolbar::ToolbarCmd;
 use crate::tray::{ID_CAPTURE, ID_EXIT, Tray, TrayEvent};
-use crate::worker::{Job, Paragraph, Worker};
+use crate::worker::{Job, Worker};
 
 /// 低级键盘钩子线程发给主窗口的"热键按下"消息。
 pub const WM_APP_HOTKEY: u32 = WM_APP + 1;
@@ -31,8 +36,9 @@ pub const WM_APP_HOTKEY: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 /// 工作线程识别翻译完成，结果在 channel 里，消息本身不带数据。
 pub const WM_APP_RESULT: u32 = WM_APP + 3;
-/// 结果窗口失去激活或用户按 Esc，由主窗口销毁它。wParam 是要关的那个结果窗口。
-pub const WM_APP_CLOSE_RESULT: u32 = WM_APP + 4;
+/// 遮罩收起后弹保存对话框。图像在 pending_save 里，消息本身不带数据。
+/// 对话框会泵消息，必须在 with_app 外面处理。
+pub const WM_APP_SAVE: u32 = WM_APP + 4;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
@@ -48,11 +54,11 @@ pub struct App {
     pub overlay: Option<Overlay>,
     _hotkey: Hotkey,
     tray: Option<Tray>,
-    result: Option<ResultWindow>,
     next_id: u64,
-    pending: Option<u64>,
-    /// 从按下 T 到译文显示出来的计时。
+    /// 从按下翻译到译文显示出来的计时。
     translate_at: Option<(u64, Instant)>,
+    /// 等保存对话框取走的图。hide 不会清它。
+    pending_save: Option<Image>,
     worker: Worker,
 }
 
@@ -104,10 +110,9 @@ pub fn run() -> Result<()> {
                 overlay: Some(overlay),
                 _hotkey: hotkey,
                 tray: Some(tray),
-                result: None,
                 next_id: 1,
-                pending: None,
                 translate_at: None,
+                pending_save: None,
                 worker,
             })
         });
@@ -119,11 +124,8 @@ pub fn run() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let handled = with_app(|app| app.pretranslate(&msg)).unwrap_or(false);
-            if !handled {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
     // 卸载钩子、释放 D3D 资源
@@ -165,8 +167,6 @@ fn disable_power_throttling() {
 
 impl App {
     fn on_hotkey(&mut self) {
-        // 新的一次截图把上次的译文收掉，迟到的结果也不再复制
-        self.close_result();
         // 弹出失败多半是显示设置变了或显卡驱动重置了，重建一次再试；还不行就放弃这次，下次按键再建
         for attempt in 0..2 {
             if self.overlay.is_none() {
@@ -194,108 +194,102 @@ impl App {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        let (result, req, started) = {
-            let overlay = self.overlay.as_mut()?;
-            let result = overlay.handle(hwnd, msg, wparam, lparam);
-            let req = overlay.take_request();
-            let started = overlay.take_request_at();
-            (result, req, started)
+        let result = self.overlay.as_mut()?.handle(hwnd, msg, wparam, lparam);
+        self.begin_requested_translate();
+        self.flush_save();
+        result
+    }
+
+    /// 按钮栏点击。翻译、复制、保存、关闭都在遮罩里做完。
+    pub(crate) fn on_toolbar(&mut self, cmd: ToolbarCmd) {
+        eprintln!("[toolbar] {cmd:?}");
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.command(cmd);
+        }
+        self.begin_requested_translate();
+        self.flush_save();
+    }
+
+    pub(crate) fn on_board_copy(&mut self) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.on_board_copy();
+        }
+        self.flush_save();
+    }
+
+    pub(crate) fn paint_board(&mut self, hwnd: HWND) -> bool {
+        self.overlay
+            .as_mut()
+            .is_some_and(|overlay| overlay.paint_board(hwnd))
+    }
+
+    /// 取走遮罩里刚产生的翻译请求并开始翻译。按 T 和点「翻译」共用。
+    fn begin_requested_translate(&mut self) {
+        let (req, started) = {
+            let Some(overlay) = self.overlay.as_mut() else {
+                return;
+            };
+            (overlay.take_request(), overlay.take_request_at())
         };
         if let Some(req) = req {
             self.begin_translate(req, started.unwrap_or_else(Instant::now));
         }
-        result
     }
 
     fn begin_translate(&mut self, req: TranslateRequest, started: Instant) {
-        self.result.take();
+        eprintln!(
+            "[app] translate {}x{} at {} dpi",
+            req.rect.right - req.rect.left,
+            req.rect.bottom - req.rect.top,
+            req.dpi
+        );
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.pending = Some(id);
         self.translate_at = Some((id, started));
-        let (work, dpi) = crate::result::monitor_of(req.rect);
-        match ResultWindow::open(self.hinst, self.main, req.rect, work, dpi) {
-            Ok(win) => self.result = Some(win),
-            Err(e) => eprintln!("[app] result window: {e}"),
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_pending(id);
         }
         self.worker.submit(Job {
             id,
             image: req.image,
-            dpi,
+            dpi: req.dpi,
         });
     }
 
     fn on_worker_result(&mut self) {
         for outcome in self.worker.take_results() {
-            if self.pending != Some(outcome.id) {
-                continue;
-            }
-            if let Some(win) = &mut self.result {
-                win.show_outcome(&outcome);
-            }
-            if let Some((id, t0)) = self.translate_at
-                && id == outcome.id
+            let id = outcome.id;
+            let shown = outcome.image.is_some();
+            let handled = self
+                .overlay
+                .as_mut()
+                .is_some_and(|overlay| overlay.on_outcome(outcome));
+            if handled
+                && shown
+                && let Some((pending, t0)) = self.translate_at
+                && pending == id
             {
                 eprintln!(
                     "[app] translate shown in {:.0}ms",
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
+                self.translate_at = None;
             }
-            if let Some(text) = copied_text(&outcome.paragraphs)
-                && let Err(e) = crate::clipboard::copy_text(self.main, &text)
-            {
-                eprintln!("[app] copy translation failed: {e}");
-            }
-            self.pending = None;
-            self.translate_at = None;
         }
     }
 
-    fn close_result(&mut self) {
-        self.result.take();
-        self.pending = None;
-        self.translate_at = None;
-    }
-
-    /// 只关 `hwnd` 这个结果窗口。关闭消息是异步的，到的时候可能已经换成新窗口了。
-    fn close_result_if(&mut self, hwnd: HWND) {
-        if self.result.as_ref().is_some_and(|r| r.hwnd() == hwnd) {
-            self.close_result();
-        }
-    }
-
-    /// 焦点在结果窗口上时，Esc 关闭，Ctrl+A 全选。处理过的消息不再分发。
-    fn pretranslate(&mut self, msg: &MSG) -> bool {
-        let Some(result) = &self.result else {
-            return false;
+    /// 遮罩把图放进待保存槽之后，通知主窗口去弹对话框。
+    fn flush_save(&mut self) {
+        let Some(image) = self
+            .overlay
+            .as_mut()
+            .and_then(|overlay| overlay.take_save())
+        else {
+            return;
         };
-        if msg.hwnd.0.is_null() {
-            return false;
-        }
-        let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
-        if root != result.hwnd() {
-            return false;
-        }
-        if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
-            return false;
-        }
-        match VIRTUAL_KEY(msg.wParam.0 as u16) {
-            VK_ESCAPE => {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(self.main),
-                        WM_APP_CLOSE_RESULT,
-                        WPARAM(result.hwnd().0 as usize),
-                        LPARAM(0),
-                    );
-                }
-                true
-            }
-            VK_A if ctrl_down() => {
-                result.select_all();
-                true
-            }
-            _ => false,
+        self.pending_save = Some(image);
+        unsafe {
+            let _ = PostMessageW(Some(self.main), WM_APP_SAVE, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -418,6 +412,23 @@ unsafe extern "system" fn main_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 保存对话框自己会泵消息，不能在拿着 App 借用的时候弹。
+    if msg == WM_APP_SAVE {
+        let image = with_app(|app| app.pending_save.take()).flatten();
+        if let Some(image) = image
+            && let Err(e) = save_png_dialog(hwnd, &image)
+        {
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(format!("保存失败：{e}")),
+                    w!("TransLay"),
+                    MB_ICONERROR | MB_OK,
+                );
+            }
+        }
+        return LRESULT(0);
+    }
     if msg == WM_APP_TRAY {
         let menu_at = with_app(|app| app.on_tray(wparam, lparam)).flatten();
         if let Some((owner, x, y)) = menu_at {
@@ -428,9 +439,6 @@ unsafe extern "system" fn main_proc(
     let handled = match msg {
         WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
         WM_APP_RESULT => with_app(|app| app.on_worker_result()),
-        WM_APP_CLOSE_RESULT => {
-            with_app(|app| app.close_result_if(HWND(wparam.0 as *mut core::ffi::c_void)))
-        }
         WM_DISPLAYCHANGE => with_app(|app| app.on_display_change()),
         WM_TIMER => with_app(|app| app.on_timer(wparam.0).then_some(())).flatten(),
         WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),
@@ -442,18 +450,74 @@ unsafe extern "system" fn main_proc(
     }
 }
 
-fn ctrl_down() -> bool {
-    unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 }
+/// 弹出保存对话框，把图写成 PNG。用户取消不是错误。
+fn save_png_dialog(owner: HWND, image: &Image) -> std::result::Result<(), String> {
+    let now = unsafe { GetLocalTime() };
+    let name = format!(
+        "TransLay_{:04}{:02}{:02}_{:02}{:02}{:02}.png",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    );
+    let mut file = vec![0u16; 32_768];
+    let encoded: Vec<u16> = name.encode_utf16().collect();
+    file[..encoded.len()].copy_from_slice(&encoded);
+    // 滤镜字符串中间和末尾都要有 \0。
+    let filter: Vec<u16> = "PNG\0*.png\0\0".encode_utf16().collect();
+    let initial = pictures_dir().unwrap_or_default();
+    let mut initial_wide: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrInitialDir: PCWSTR(initial_wide.as_mut_ptr()),
+        lpstrDefExt: w!("png"),
+        nFilterIndex: 1,
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    let picked = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if !picked {
+        let err = unsafe { CommDlgExtendedError() };
+        if err.0 == 0 {
+            return Ok(());
+        }
+        return Err(format!("对话框错误 {}", err.0));
+    }
+    let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    let path = String::from_utf16(&file[..end]).map_err(|e| e.to_string())?;
+    write_png(&path, image)
 }
 
-/// 和窗口上半部分一样：每段有译文用译文，没有就用原文（比如中文段落）。没有段落时不改剪贴板。
-fn copied_text(paragraphs: &[Paragraph]) -> Option<String> {
-    if paragraphs.is_empty() {
-        return None;
+fn pictures_dir() -> Option<String> {
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        text
     }
-    let parts: Vec<&str> = paragraphs
-        .iter()
-        .map(|p| p.target.as_deref().unwrap_or(&p.source))
-        .collect();
-    Some(parts.join("\r\n\r\n"))
+}
+
+fn write_png(path: &str, image: &Image) -> std::result::Result<(), String> {
+    let expect = image.width as usize * image.height as usize * 4;
+    if image.data.len() < expect {
+        return Err(format!(
+            "图像数据 {} 字节，{}x{} 需要 {expect}",
+            image.data.len(),
+            image.width,
+            image.height
+        ));
+    }
+    let mut rgba = image.data[..expect].to_vec();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .map_err(|e| e.to_string())?
+        .write_image_data(&rgba)
+        .map_err(|e| e.to_string())
 }

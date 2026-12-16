@@ -4,12 +4,16 @@
 //! TransLay：Windows 截图翻译工具。架构见 docs/ARCHITECTURE.md。
 
 mod app;
+mod board;
 mod capture;
 mod clipboard;
+mod gfx;
 mod hotkey;
+mod layout;
 mod overlay;
+mod paint;
 mod para;
-mod result;
+mod toolbar;
 mod tray;
 mod worker;
 

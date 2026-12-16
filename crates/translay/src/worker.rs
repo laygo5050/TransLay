@@ -11,7 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::app::WM_APP_RESULT;
 use crate::capture::Image;
-use crate::para::{self, LineBox};
+use crate::gfx::Gfx;
+use crate::layout::{self, Block, Part};
+use crate::{paint, para};
 
 /// 距离最后一次 prepare 或 process 这么久，就释放两个引擎。
 const IDLE: Duration = Duration::from_secs(5 * 60);
@@ -31,6 +33,8 @@ pub struct Paragraph {
 pub struct Outcome {
     pub id: u64,
     pub paragraphs: Vec<Paragraph>,
+    /// 译文排回原位置的图，和提交的图一样大。没有可翻译的段落或排版失败时为 None
+    pub image: Option<Image>,
     /// 给用户看的问题说明，例如"本地翻译不可用：……"，没有问题时为 None
     pub notice: Option<String>,
 }
@@ -136,6 +140,8 @@ struct Engines {
     mt: Option<(Arc<mt::Library>, mt::Translator)>,
     ocr_error: Option<String>,
     mt_error: Option<String>,
+    /// 排译文图用。第一次用时建，不随空闲释放（很小）。
+    gfx: Option<Gfx>,
     /// 有引擎占用着内存时才计时；到点释放。
     last_used: Option<Instant>,
 }
@@ -147,6 +153,7 @@ impl Engines {
             mt: None,
             ocr_error: None,
             mt_error: None,
+            gfx: None,
             last_used: None,
         }
     }
@@ -204,6 +211,7 @@ impl Engines {
             return Outcome {
                 id: 0,
                 paragraphs: Vec::new(),
+                image: None,
                 notice: Some(format!("文字识别不可用：{err}")),
             };
         };
@@ -230,35 +238,39 @@ impl Engines {
                 return Outcome {
                     id: 0,
                     paragraphs: Vec::new(),
+                    image: None,
                     notice: Some(format!("文字识别不可用：{e}")),
                 };
             }
         };
 
-        let boxes: Vec<LineBox<'_>> = lines
+        let parts: Vec<Part<'_>> = lines
             .iter()
-            .map(|line| LineBox {
+            .map(|line| Part {
                 text: &line.text,
                 rect: line.rect,
             })
             .collect();
-        let merged = para::merge(&boxes);
+        let t = Instant::now();
+        let blocks = layout::analyze(image, &parts);
+        let layout_ms = elapsed_ms(t);
         let nlines = lines.len();
-        if merged.is_empty() {
+        if blocks.is_empty() {
             eprintln!(
                 "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr {ocr_ms:.0}ms {nlines} lines, 0 paras, mt -"
             );
             return Outcome {
                 id: 0,
                 paragraphs: Vec::new(),
+                image: None,
                 notice: Some("没有识别到文字".into()),
             };
         }
 
-        let mut paragraphs: Vec<Paragraph> = merged
-            .into_iter()
-            .map(|source| Paragraph {
-                source,
+        let mut paragraphs: Vec<Paragraph> = blocks
+            .iter()
+            .map(|b| Paragraph {
+                source: b.source.clone(),
                 target: None,
             })
             .collect();
@@ -269,15 +281,56 @@ impl Engines {
             .map(|(i, _)| i)
             .collect();
 
-        let (mt_note, notice) = self.translate_into(&mut paragraphs, &todo);
+        let (mt_note, mut notice) = self.translate_into(&mut paragraphs, &todo);
+        let t = Instant::now();
+        let image = self.paint(image, &blocks, &paragraphs);
+        let paint_ms = elapsed_ms(t);
+        if notice.is_none() && image.is_none() {
+            notice = Some(if paragraphs.iter().any(|p| p.target.is_some()) {
+                "译文排版失败".into()
+            } else {
+                "没有需要翻译的英文".into()
+            });
+        }
         eprintln!(
-            "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr {ocr_ms:.0}ms {nlines} lines, {} paras, mt {mt_note}",
+            "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr {ocr_ms:.0}ms {nlines} lines, {} paras (layout {layout_ms:.1}ms), mt {mt_note}, paint {paint_ms:.1}ms",
             paragraphs.len()
         );
         Outcome {
             id: 0,
             paragraphs,
+            image,
             notice,
+        }
+    }
+
+    /// 把译文画回原图。没有译文时不画。
+    fn paint(
+        &mut self,
+        image: &Image,
+        blocks: &[Block],
+        paragraphs: &[Paragraph],
+    ) -> Option<Image> {
+        if paragraphs.iter().all(|p| p.target.is_none()) {
+            return None;
+        }
+        if self.gfx.is_none() {
+            match Gfx::new() {
+                Ok(g) => self.gfx = Some(g),
+                Err(e) => {
+                    eprintln!("[worker] gfx init failed: {e}");
+                    return None;
+                }
+            }
+        }
+        let gfx = self.gfx.as_ref()?;
+        let targets: Vec<Option<String>> = paragraphs.iter().map(|p| p.target.clone()).collect();
+        match paint::compose(gfx, image, blocks, &targets) {
+            Ok(img) => Some(img),
+            Err(e) => {
+                eprintln!("[worker] paint failed: {e}");
+                None
+            }
         }
     }
 
@@ -307,7 +360,11 @@ impl Engines {
         match translated {
             Ok(outs) => {
                 for (i, text) in todo.iter().copied().zip(outs) {
-                    paragraphs[i].target = Some(mt::fix_zh_punct(&text));
+                    let text = mt::fix_zh_punct(&text);
+                    // 译出来和原文一样（UTF-8、产品名）：当没翻译，原图不动
+                    if text.trim() != paragraphs[i].source.trim() {
+                        paragraphs[i].target = Some(text);
+                    }
                 }
                 (note, None)
             }
@@ -432,6 +489,88 @@ mod tests {
                 p.source,
                 p.target
             );
+        }
+    }
+
+    /// 译文图效果预览，写到 .delegate/tmp/preview-*.png：
+    /// cargo test --release render_preview -- --ignored --nocapture
+    /// 另外的图用环境变量 TRANSLAY_PREVIEW 给，分号分隔，按 96 DPI 处理。
+    #[test]
+    #[ignore]
+    fn render_preview() {
+        if !assets_ready() {
+            eprintln!("跳过");
+            return;
+        }
+        let mut engines = Engines::new();
+        engines.ensure();
+        let mut cases: Vec<(String, Image, u32)> = Vec::new();
+        for name in ["en-article", "ui-small", "zh-article"] {
+            let path = std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../ocr/testdata/images"
+            ))
+            .join(format!("{name}.png"));
+            let (width, height, data) = load_png(&path).unwrap();
+            cases.push((
+                name.into(),
+                Image {
+                    width,
+                    height,
+                    data,
+                },
+                case_dpi(name),
+            ));
+        }
+        if let Ok(list) = std::env::var("TRANSLAY_PREVIEW") {
+            for p in list.split(';').filter(|p| !p.is_empty()) {
+                let path = std::path::PathBuf::from(p);
+                let (width, height, data) = load_png(&path).unwrap();
+                let name = path.file_stem().unwrap().to_string_lossy().to_string();
+                cases.push((
+                    name,
+                    Image {
+                        width,
+                        height,
+                        data,
+                    },
+                    96,
+                ));
+            }
+        }
+        for (name, image, dpi) in cases {
+            if let Some(ocr) = engines.ocr.as_mut() {
+                let view = ocr::Image {
+                    width: image.width,
+                    height: image.height,
+                    stride: image.width as usize * 4,
+                    bgra: &image.data,
+                };
+                let opts = ocr::Options {
+                    det_max_side: det_max_side(image.width, image.height, dpi),
+                    ..ocr::Options::default()
+                };
+                for l in ocr.recognize(&view, &opts).unwrap().0 {
+                    eprintln!(
+                        "    box {:?} h {} {:?}",
+                        l.rect,
+                        l.rect[3] - l.rect[1],
+                        l.text
+                    );
+                }
+            }
+            let out = engines.process(&image, dpi);
+            for p in &out.paragraphs {
+                eprintln!("  {:?} -> {:?}", p.source, p.target);
+            }
+            if let Some(img) = &out.image {
+                crate::gfx::tests::save_png(
+                    &crate::gfx::tests::tmp_dir().join(format!("preview-{name}.png")),
+                    img.width,
+                    img.height,
+                    &img.data,
+                );
+            }
         }
     }
 

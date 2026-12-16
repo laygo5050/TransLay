@@ -1,51 +1,4 @@
-//! 把 OCR 行合并成段落，并判断一段文字要不要送去英译中。
-
-/// 一行 OCR 结果。rect 是 x0, y0, x1, y1（像素，x1、y1 不含），和 ocr::Line 一样。
-#[derive(Debug, Clone, Copy)]
-pub struct LineBox<'a> {
-    pub text: &'a str,
-    pub rect: [i32; 4],
-}
-
-/// 把按阅读顺序排好的行合并成段落，返回每段的文字。
-pub fn merge(lines: &[LineBox<'_>]) -> Vec<String> {
-    struct Acc {
-        text: String,
-        last: String,
-        rect: [i32; 4],
-    }
-
-    let mut out = Vec::new();
-    let mut cur: Option<Acc> = None;
-    for line in lines {
-        let text = line.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if let Some(prev) = &mut cur {
-            if joins(prev.rect, &prev.last, line.rect) {
-                prev.text = append(&prev.text, &prev.last, text);
-                prev.last = text.to_string();
-                prev.rect = line.rect;
-            } else {
-                out.push(std::mem::take(&mut prev.text));
-                prev.last = text.to_string();
-                prev.text.clone_from(&prev.last);
-                prev.rect = line.rect;
-            }
-        } else {
-            cur = Some(Acc {
-                text: text.to_string(),
-                last: text.to_string(),
-                rect: line.rect,
-            });
-        }
-    }
-    if let Some(cur) = cur {
-        out.push(cur.text);
-    }
-    out
-}
+//! 段落文字的拼接，以及判断一段文字要不要送去英译中。
 
 /// 以中日韩文字为主、不该送去英译中的文字返回 true。
 ///
@@ -68,46 +21,32 @@ pub fn skip_translation(text: &str) -> bool {
     words == 0 || cjk >= words
 }
 
-/// prev 是当前段落的最后一行。四个条件都满足才把 next 并进来。
-fn joins(prev: [i32; 4], prev_text: &str, next: [i32; 4]) -> bool {
-    let h1 = prev[3] - prev[1];
-    let h2 = next[3] - next[1];
-    if h1 <= 0 || h2 <= 0 {
-        return false;
+/// 把两行文字拼起来。行尾连字符断开的单词直接接上；中日韩文字和全角标点旁边不加空格；
+/// 下一行以标点开头或上一行以左括号、左引号结尾时也不加空格。
+pub fn join(a: &str, b: &str) -> String {
+    if a.is_empty() {
+        return b.to_string();
     }
-    let (min_h, max_h) = if h1 < h2 { (h1, h2) } else { (h2, h1) };
-    // max <= 1.4 * min，用整数比较避免 1.4 的二进制误差
-    if i64::from(max_h) * 5 > i64::from(min_h) * 7 {
-        return false;
-    }
-    let h = i64::from(min_h);
-    let ny0 = i64::from(next[1]);
-    let py0 = i64::from(prev[1]);
-    let py1 = i64::from(prev[3]);
-    // next 在 prev 下方，且间距不超过 0.8 倍行高
-    if ny0 * 2 < py0 * 2 + h || (ny0 - py1) * 5 > h * 4 {
-        return false;
-    }
-    if !(next[0] < prev[2] && prev[0] < next[2]) {
-        return false;
-    }
-    !ends_sentence(prev_text)
-}
-
-fn append(para: &str, prev: &str, next: &str) -> String {
-    debug_assert!(para.ends_with(prev));
-    let mut out = String::with_capacity(para.len() + next.len() + 1);
-    out.push_str(para);
-    if hyphen_join(prev, next) {
+    let mut out = String::with_capacity(a.len() + b.len() + 1);
+    out.push_str(a);
+    if hyphen_join(a, b) {
         out.pop();
-        out.push_str(next);
+        out.push_str(b);
         return out;
     }
-    if !cjk_glue(prev, next) {
+    let tight = cjk_glue(a, b)
+        || b.starts_with(['.', ',', '!', '?', ';', ':', ')'])
+        || a.ends_with(['(', '\u{201C}']);
+    if !tight {
         out.push(' ');
     }
-    out.push_str(next);
+    out.push_str(b);
     out
+}
+
+/// 有没有中日韩文字。
+pub fn has_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_letter)
 }
 
 /// 行尾连字符是断词：去掉它，两行直接拼起来。
@@ -127,7 +66,7 @@ fn cjk_glue(prev: &str, next: &str) -> bool {
         || next.chars().next().is_some_and(is_cjk_glue)
 }
 
-fn ends_sentence(text: &str) -> bool {
+pub fn ends_sentence(text: &str) -> bool {
     let stripped = text.trim_end_matches(|c: char| c.is_whitespace() || is_closer(c));
     stripped.chars().next_back().is_some_and(is_sentence_end)
 }
@@ -140,14 +79,11 @@ fn is_closer(c: char) -> bool {
 }
 
 fn is_sentence_end(c: char) -> bool {
-    matches!(
-        c,
-        '.' | '!' | '?' | ';' | ':' | '。' | '！' | '？' | '；' | '：' | '…'
-    )
+    matches!(c, '.' | '!' | '?' | ':' | '。' | '！' | '？' | '：')
 }
 
 /// 汉字、假名、谚文。全角标点不算。
-fn is_cjk_letter(c: char) -> bool {
+pub fn is_cjk_letter(c: char) -> bool {
     matches!(
         c,
         '\u{3400}'..='\u{4DBF}'
@@ -181,105 +117,26 @@ fn is_fullwidth_punct(c: char) -> bool {
 mod tests {
     use super::*;
 
-    fn line(text: &str, x0: i32, y0: i32, x1: i32, y1: i32) -> LineBox<'_> {
-        LineBox {
-            text,
-            rect: [x0, y0, x1, y1],
-        }
+    #[test]
+    fn join_cases() {
+        assert_eq!(join("Hello", "world"), "Hello world");
+        assert_eq!(join("", "world"), "world");
+        assert_eq!(join("trans-", "late"), "translate");
+        // 大写开头不是断词，连字符留着
+        assert_eq!(join("well-", "Known"), "well- Known");
+        assert_eq!(join("你好", "世界"), "你好世界");
+        assert_eq!(join("Hello", ", world"), "Hello, world");
+        assert_eq!(join("(", "note)"), "(note)");
     }
 
     #[test]
-    fn similar_height_merges() {
-        // 行高 20 和 24：24 <= 1.4 * 20
-        let lines = [line("Hello", 0, 0, 120, 20), line("world", 0, 22, 120, 46)];
-        assert_eq!(merge(&lines), vec!["Hello world".to_string()]);
-    }
-
-    #[test]
-    fn different_height_splits() {
-        // 标题 40、正文 20，其余条件都满足
-        let lines = [
-            line("Settings", 0, 0, 200, 40),
-            line("Choose a folder", 0, 44, 200, 64),
-        ];
-        assert_eq!(
-            merge(&lines),
-            vec!["Settings".to_string(), "Choose a folder".to_string()]
-        );
-    }
-
-    #[test]
-    fn small_gap_merges() {
-        let lines = [line("Hello", 0, 0, 80, 20), line("world", 0, 24, 80, 44)];
-        assert_eq!(merge(&lines), vec!["Hello world".to_string()]);
-    }
-
-    #[test]
-    fn same_line_save_cancel_does_not_merge() {
-        // 同一行左右两个框，x 有重叠，只因不在下方而拆开
-        let lines = [line("Save", 0, 10, 60, 30), line("Cancel", 40, 10, 130, 30)];
-        assert_eq!(
-            merge(&lines),
-            vec!["Save".to_string(), "Cancel".to_string()]
-        );
-    }
-
-    #[test]
-    fn horizontal_overlap_merges() {
-        let lines = [line("Hello", 0, 0, 100, 20), line("world", 40, 22, 150, 42)];
-        assert_eq!(merge(&lines), vec!["Hello world".to_string()]);
-    }
-
-    #[test]
-    fn disjoint_columns_split() {
-        let lines = [
-            line("Left column", 0, 0, 80, 20),
-            line("Right column", 200, 22, 320, 42),
-        ];
-        assert_eq!(
-            merge(&lines),
-            vec!["Left column".to_string(), "Right column".to_string()]
-        );
-    }
-
-    #[test]
-    fn sentence_continues_merges() {
-        let lines = [line("Hello", 0, 0, 80, 20), line("world", 0, 22, 80, 42)];
-        assert_eq!(merge(&lines), vec!["Hello world".to_string()]);
-    }
-
-    #[test]
-    fn sentence_end_splits() {
-        let lines = [line("Hello.", 0, 0, 80, 20), line("World", 0, 22, 80, 42)];
-        assert_eq!(
-            merge(&lines),
-            vec!["Hello.".to_string(), "World".to_string()]
-        );
-        // 句号外面的引号先剥掉，仍然算句末
-        let quoted = [line("Hello.\"", 0, 0, 80, 20), line("World", 0, 22, 80, 42)];
-        assert_eq!(merge(&quoted).len(), 2);
-    }
-
-    #[test]
-    fn hyphen_joins_a_broken_word() {
-        let lines = [line("trans-", 0, 0, 80, 20), line("late", 0, 22, 80, 42)];
-        assert_eq!(merge(&lines), vec!["translate".to_string()]);
-    }
-
-    #[test]
-    fn chinese_joins_without_space() {
-        let lines = [line("你好", 0, 0, 40, 20), line("世界", 0, 22, 40, 42)];
-        assert_eq!(merge(&lines), vec!["你好世界".to_string()]);
-    }
-
-    #[test]
-    fn trims_and_skips_blank_lines() {
-        let lines = [
-            line("   ", 0, 0, 40, 16),
-            line("  Hello ", 0, 20, 80, 40),
-            line(" world  ", 0, 42, 80, 62),
-        ];
-        assert_eq!(merge(&lines), vec!["Hello world".to_string()]);
+    fn sentence_end_cases() {
+        assert!(ends_sentence("Hello."));
+        assert!(ends_sentence("Hello.\""));
+        assert!(ends_sentence("你好。"));
+        assert!(ends_sentence("Note:"));
+        assert!(!ends_sentence("Hello,"));
+        assert!(!ends_sentence("Hello"));
     }
 
     #[test]
