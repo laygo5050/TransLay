@@ -168,4 +168,4 @@ MiniTranslate 里的 `ocr-layout.mjs` 负责合并段落、补行首行尾漏字
 
 可以用 `build.cmd` 一键编译以上三个 C++ 文件，产物在 `out/`。
 
-MSVC 在 `D:\VS\BuildTools`，编译前先运行 `D:\VS\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。这台机器上也装了 Rust（cargo）和 Node。
+MSVC 在 `D:\VS\BuildTools`。`build.cmd` 会先用 vswhere 找 Visual Studio，找不到再用这个路径，然后运行其中的 `vcvars64.bat`。这台机器上也装了 Rust（cargo）和 Node。
