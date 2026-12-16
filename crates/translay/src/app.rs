@@ -1,0 +1,158 @@
+//! 程序主体：隐藏的主窗口接收热键和系统通知，所有窗口的消息循环都在主线程。
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Error, HSTRING, Result, w};
+
+use crate::hotkey::Hotkey;
+use crate::overlay::Overlay;
+
+/// 低级键盘钩子线程发给主窗口的"热键按下"消息。
+pub const WM_APP_HOTKEY: u32 = WM_APP + 1;
+
+const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
+
+pub struct App {
+    hinst: HINSTANCE,
+    pub main: HWND,
+    /// 显示器变化后重建失败时为 None，下次按热键再试。
+    pub overlay: Option<Overlay>,
+    _hotkey: Hotkey,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// 在主线程上访问程序状态。窗口过程被重入时（比如 ShowWindow 同步发来的消息）拿不到，返回 None，
+/// 调用方应交给 DefWindowProc 处理。
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn run() -> Result<()> {
+    let t0 = Instant::now();
+    unsafe {
+        // 每个显示器独立 DPI：窗口坐标、鼠标坐标和截屏纹理都是物理像素，一一对应
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let main = create_main_window(hinst)?;
+        let overlay = Overlay::new(hinst)?;
+        let hotkey = Hotkey::install(main)?;
+        eprintln!(
+            "[app] ready in {:.1}ms, hotkey via {}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            hotkey.describe()
+        );
+        APP.with(|c| {
+            *c.borrow_mut() = Some(App {
+                hinst,
+                main,
+                overlay: Some(overlay),
+                _hotkey: hotkey,
+            })
+        });
+
+        // --show：启动完成后立刻弹出遮罩，用来测冷启动
+        if std::env::args().any(|a| a == "--show") {
+            PostMessageW(Some(main), WM_APP_HOTKEY, WPARAM(0), LPARAM(0))?;
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // 卸载钩子、释放 D3D 资源
+    APP.with(|c| c.borrow_mut().take());
+    Ok(())
+}
+
+/// 显示错误对话框。release 构建没有控制台，启动失败只能这样告诉用户。
+pub fn fatal(text: &str) {
+    eprintln!("{text}");
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("TransLay"),
+            MB_ICONERROR | MB_OK,
+        );
+    }
+}
+
+impl App {
+    fn on_hotkey(&mut self) {
+        if self.overlay.is_none() {
+            self.rebuild_overlay();
+        }
+        if let Some(o) = &mut self.overlay {
+            o.show();
+        }
+    }
+
+    /// 分辨率或显示器布局变了：截屏和交换链都要按新尺寸重建。先释放旧的，再建新的，
+    /// 避免同一块屏幕同时存在两个桌面复制。
+    fn rebuild_overlay(&mut self) {
+        self.overlay = None;
+        match Overlay::new(self.hinst) {
+            Ok(o) => self.overlay = Some(o),
+            Err(e) => eprintln!("[app] rebuild overlay failed: {e}"),
+        }
+    }
+}
+
+unsafe fn create_main_window(hinst: HINSTANCE) -> Result<HWND> {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: hinst,
+            lpszClassName: MAIN_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(Error::from_thread());
+        }
+        // 普通的隐藏顶层窗口（不用 message-only 窗口），这样才收得到 WM_DISPLAYCHANGE 和 TaskbarCreated 广播
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            MAIN_CLASS,
+            w!("TransLay"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+    }
+}
+
+unsafe extern "system" fn main_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = match msg {
+        WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
+        WM_DISPLAYCHANGE => with_app(|app| app.rebuild_overlay()),
+        _ => None,
+    };
+    match handled {
+        Some(()) => LRESULT(0),
+        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
