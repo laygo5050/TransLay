@@ -1,0 +1,51 @@
+﻿output 3200x2000 @ 90Hz, rounds=10
+round  1: snipcold base=255 first=  403.4ms settled=  403.4ms final=102 frames=4
+ready in 131.4ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.03ms  show 13.63ms  render+present 0.67ms  total 14.32ms 
+          protocold base=255 first=  199.3ms settled=  199.3ms final=145 frames=3
+ready in 128.2ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.07ms  show 15.77ms  render+present 0.57ms  total 16.41ms 
+round  2: protocold base=255 first=  158.1ms settled=  158.1ms final=145 frames=3
+          snipcold base=255 first=  360.3ms settled=  360.3ms final=102 frames=2
+round  3: snipcold base=255 first=  378.0ms settled=  378.0ms final=102 frames=3
+ready in 145.1ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.05ms  show 15.24ms  render+present 0.65ms  total 15.93ms 
+          protocold base=255 first=  167.6ms settled=  167.6ms final=145 frames=3
+ready in 143.8ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.03ms  show 14.38ms  render+present 0.59ms  total 15.01ms 
+round  4: protocold base=255 first=  175.4ms settled=  175.4ms final=145 frames=3
+          snipcold base=255 first=  387.8ms settled=  387.8ms final=102 frames=2
+round  5: snipcold base=255 first=  367.3ms settled=  367.3ms final=102 frames=2
+ready in 144.0ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.04ms  show 15.86ms  render+present 0.54ms  total 16.44ms 
+          protocold base=255 first=  176.4ms settled=  176.4ms final=145 frames=3
+ready in 127.4ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.04ms  show 14.15ms  render+present 0.36ms  total 14.54ms 
+round  6: protocold base=255 first=  168.5ms settled=  168.5ms final=145 frames=2
+          snipcold base=255 first=  379.8ms settled=  379.8ms final=102 frames=3
+round  7: snipcold base=255 first=  392.6ms settled=  392.6ms final=102 frames=2
+ready in 120.7ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.04ms  show 15.24ms  render+present 0.46ms  total 15.74ms 
+          protocold base=255 first=  149.5ms settled=  149.5ms final=145 frames=3
+ready in 123.3ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.04ms  show 13.90ms  render+present 0.45ms  total 14.39ms 
+round  8: protocold base=255 first=  150.6ms settled=  150.6ms final=145 frames=3
+            [foreground is not the white window: Chrome_WidgetWin_1 "Google ����Ⱥ�� - Google Chrome"]
+snipcold base=244 first=  419.3ms settled=  419.3ms final= 98 frames=47
+round  9:   [foreground is not the white window: Chrome_WidgetWin_1 "Untitled - Google Chrome"]
+snipcold base=255 first=  385.4ms settled=  385.4ms final=102 frames=3
+ready in 123.1ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.03ms  show 16.04ms  render+present 0.27ms  total 16.35ms 
+          protocold base=255 first=  148.8ms settled=  148.8ms final=145 frames=3
+ready in 118.7ms, hotkey registered: 1, 3200x2000
+hotkey: grab 0.03ms  show 13.46ms  render+present 0.39ms  total 13.87ms 
+round 10: protocold base=255 first=  146.4ms settled=  146.4ms final=145 frames=3
+          snipcold base=255 first=  366.5ms settled=  366.5ms final=102 frames=2
+
+=== SUMMARY (ms from trigger to DWM present of first dimmed frame) ===
+snipcold: 10 ok, 0 missed
+  first change   : median 385.4  p90 403.4  min 360.3  max 419.3 ms
+  fully displayed: median 385.4  p90 403.4  min 360.3  max 419.3 ms
+protocold: 10 ok, 0 missed
+  first change   : median 167.6  p90 176.4  min 146.4  max 199.3 ms
+  fully displayed: median 167.6  p90 176.4  min 146.4  max 199.3 ms

@@ -1,0 +1,12 @@
+# 委托给 Grok 的原始日志和临时文件
+.delegate/logs/
+.delegate/tmp/
+
+# 编译产物
+out/
+target/
+node_modules/
+*.obj
+*.exe
+*.pdb
+*.ilk

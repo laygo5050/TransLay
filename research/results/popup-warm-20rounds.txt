@@ -1,0 +1,49 @@
+﻿output 3200x2000 @ 90Hz, rounds=20
+round  1: snip  base=255 first=  343.1ms settled=  343.1ms final=102 frames=6
+          proto base=255 first=   47.7ms settled=   47.7ms final=145 frames=2
+round  2: proto base=255 first=   32.6ms settled=   32.6ms final=145 frames=2
+          snip  base=255 first=  261.3ms settled=  261.3ms final=102 frames=5
+round  3: snip  base=255 first=  286.1ms settled=  286.1ms final=102 frames=6
+          proto base=255 first=   31.9ms settled=   31.9ms final=145 frames=2
+round  4: proto base=255 first=   31.9ms settled=   31.9ms final=145 frames=2
+          snip  base=255 first=  246.8ms settled=  246.8ms final=102 frames=6
+round  5: snip  base=255 first=  246.8ms settled=  246.8ms final=102 frames=5
+          proto base=255 first=   26.5ms settled=   26.5ms final=145 frames=1
+round  6: proto base=255 first=   35.1ms settled=   35.1ms final=145 frames=2
+          snip  base=255 first=  222.7ms settled=  222.7ms final=102 frames=6
+round  7: snip  base=255 first=  231.1ms settled=  231.1ms final=102 frames=5
+          proto base=255 first=   29.8ms settled=   29.8ms final=145 frames=2
+round  8: proto base=255 first=   22.3ms settled=   22.3ms final=145 frames=1
+          snip  base=255 first=  265.4ms settled=  265.4ms final=102 frames=6
+round  9: snip  base=255 first=  255.0ms settled=  255.0ms final=102 frames=5
+          proto base=255 first=   30.9ms settled=   30.9ms final=145 frames=2
+round 10: proto base=255 first=   18.1ms settled=   18.1ms final=145 frames=1
+          snip  base=255 first=  227.5ms settled=  227.5ms final=102 frames=6
+round 11: snip  base=255 first=  252.3ms settled=  252.3ms final=102 frames=6
+          proto base=255 first=   15.4ms settled=   15.4ms final=145 frames=1
+round 12: proto base=255 first=   30.5ms settled=   30.5ms final=145 frames=2
+          snip  base=255 first=  249.1ms settled=  249.1ms final=102 frames=6
+round 13: snip  base=255 first=  271.7ms settled=  271.7ms final=102 frames=5
+          proto base=255 first=   26.1ms settled=   26.1ms final=145 frames=2
+round 14: proto base=255 first=   22.4ms settled=   22.4ms final=145 frames=1
+          snip  base=255 first=  244.1ms settled=  244.1ms final=102 frames=4
+round 15: snip  base=255 first=  235.9ms settled=  235.9ms final=102 frames=10
+          proto base=255 first=   33.8ms settled=   33.8ms final=145 frames=2
+round 16: proto base=255 first=   18.0ms settled=   18.0ms final=145 frames=3
+          snip  base=255 first=  235.2ms settled=  235.2ms final=102 frames=6
+round 17: snip  base=255 first=  250.8ms settled=  250.8ms final=102 frames=5
+          proto base=255 first=   34.8ms settled=   34.8ms final=145 frames=2
+round 18: proto base=255 first=   31.6ms settled=   31.6ms final=145 frames=2
+          snip  base=255 first=  248.6ms settled=  248.6ms final=102 frames=5
+round 19: snip  base=255 first=  284.2ms settled=  284.2ms final=102 frames=6
+          proto base=255 first=   18.6ms settled=   18.6ms final=145 frames=1
+round 20: proto base=255 first=   14.2ms settled=   14.2ms final=145 frames=2
+          snip  base=255 first=  236.4ms settled=  236.4ms final=102 frames=6
+
+=== SUMMARY (ms from SendInput to DWM present of first dimmed frame) ===
+snip: 20 ok, 0 missed
+  first change   : median 249.1  p90 284.2  min 222.7  max 343.1 ms
+  fully displayed: median 249.1  p90 284.2  min 222.7  max 343.1 ms
+proto: 20 ok, 0 missed
+  first change   : median 30.5  p90 34.8  min 14.2  max 47.7 ms
+  fully displayed: median 30.5  p90 34.8  min 14.2  max 47.7 ms
