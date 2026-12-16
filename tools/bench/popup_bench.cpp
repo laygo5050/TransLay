@@ -142,6 +142,8 @@ static HWND WaitMain(const PROCESS_INFORMATION& pi, int ms) {
 static Result Trial(const std::string& mode) {
     SetForegroundWindow(hwnd);
     if (mode == "cold") EnsureStopped();
+    // Cursor selects which screen TransLay activates; measure that screen.
+    SetCursorPos((dx.rect.left + dx.rect.right) / 2, (dx.rect.top + dx.rect.bottom) / 2);
     Drain(700);
     if (GetForegroundWindow() != hwnd) printf("  [foreground is not the white window: %s]\n", FgName().c_str());
     std::string cmd;
@@ -194,6 +196,40 @@ static void Stats(const std::vector<Result>& rs, const char* mode) {
 
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProc(h, m, w, l); }
 
+static BOOL CALLBACK CountMonProc(HMONITOR, HDC, LPRECT, LPARAM lp) {
+    *reinterpret_cast<int*>(lp) += 1;
+    return TRUE;
+}
+
+static int MonitorCount() {
+    int n = 0;
+    EnumDisplayMonitors(nullptr, nullptr, CountMonProc, reinterpret_cast<LPARAM>(&n));
+    return n;
+}
+
+// 0 = idle for 20s, 2 = still active after 60s, 1 = GetLastInputInfo failed.
+static int WaitIdle() {
+    LASTINPUTINFO li{};
+    li.cbSize = sizeof li;
+    DWORD start = GetTickCount();
+    for (;;) {
+        if (!GetLastInputInfo(&li)) {
+            printf("GetLastInputInfo failed %lu\n", GetLastError());
+            fflush(stdout);
+            return 1;
+        }
+        DWORD now = GetTickCount();
+        if (now - li.dwTime >= 20000) return 0;
+        if (now - start >= 60000) {
+            printf("SKIP user is using the computer\n");
+            fflush(stdout);
+            return 2;
+        }
+        DWORD left = 60000 - (now - start);
+        Sleep(left < 1000 ? left : 1000);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { printf("usage: popup_bench.exe <translay.exe> <rounds> [cold]\n"); return 1; }
     char full[MAX_PATH];
@@ -207,6 +243,9 @@ int main(int argc, char** argv) {
     int rounds = atoi(argv[2]);
     bool cold = argc > 3 && std::string(argv[3]) == "cold";
 
+    int idle = WaitIdle();
+    if (idle != 0) return idle;
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FindWindowA("TransLay.Main", "TransLay") || ForApp(false)) {
         printf("stopping TransLay that was already running\n");
@@ -215,7 +254,10 @@ int main(int argc, char** argv) {
     if (!dx.Init()) { printf("DXGI init failed\n"); return 1; }
     spots[0] = { dx.W / 4, dx.H / 2 }; spots[1] = { dx.W * 3 / 4, dx.H / 2 };
     DEVMODEA dm{}; dm.dmSize = sizeof dm; EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm);
+    printf("measured monitor (%d,%d)-(%d,%d), %d monitor(s)\n",
+           (int)dx.rect.left, (int)dx.rect.top, (int)dx.rect.right, (int)dx.rect.bottom, MonitorCount());
     printf("output %dx%d @ %luHz, rounds=%d%s\n", dx.W, dx.H, dm.dmDisplayFrequency, rounds, cold ? " cold" : "");
+    fflush(stdout);
 
     WNDCLASSA wc{}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandle(nullptr);
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH); wc.lpszClassName = "SnipBenchWhite";
