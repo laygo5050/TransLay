@@ -9,7 +9,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::core::{Error, Result};
 
 use crate::capture::Image;
@@ -18,7 +18,15 @@ use crate::capture::Image;
 pub fn copy_image(owner: HWND, img: &Image) -> Result<()> {
     let dib = build_dib(img);
     let mut clip = ClipboardLock::open(owner)?;
-    let result = set_clipboard_dib(&dib);
+    let result = set_clipboard_bytes(u32::from(CF_DIB.0), &dib);
+    result.and(clip.close())
+}
+
+/// 把文字以 CF_UNICODETEXT 放上剪贴板。换行统一成 `\r\n`，以 0 结尾。
+pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
+    let bytes = encode_cf_unicodetext(text);
+    let mut clip = ClipboardLock::open(owner)?;
+    let result = set_clipboard_bytes(u32::from(CF_UNICODETEXT.0), &bytes);
     result.and(clip.close())
 }
 
@@ -94,14 +102,47 @@ impl Drop for ClipboardLock {
     }
 }
 
-fn set_clipboard_dib(dib: &[u8]) -> Result<()> {
+/// `&str` 转成剪贴板用的 UTF-16 字节：换行是 `\r\n`，末尾一个 0。
+fn encode_cf_unicodetext(text: &str) -> Vec<u8> {
+    let mut units = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                units.push(u16::from(b'\r'));
+                units.push(u16::from(b'\n'));
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            '\n' => {
+                units.push(u16::from(b'\r'));
+                units.push(u16::from(b'\n'));
+            }
+            other => {
+                let mut buf = [0u16; 2];
+                for unit in other.encode_utf16(&mut buf) {
+                    units.push(*unit);
+                }
+            }
+        }
+    }
+    units.push(0);
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<()> {
     unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, dib.len())?;
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         let ptr = GlobalLock(mem);
         if ptr.is_null() {
             return free_err(mem, Error::from_thread());
         }
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr.cast::<u8>(), dib.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
         // 锁计数回到 0 时 GlobalUnlock 返回 FALSE，并把 LastError 设成 0，这是成功。
         // windows crate 把 FALSE 当成 Err，所以成功与否要再看 LastError。
         if GlobalUnlock(mem).is_err() && GetLastError() != ERROR_SUCCESS {
@@ -111,7 +152,7 @@ fn set_clipboard_dib(dib: &[u8]) -> Result<()> {
             return free_err(mem, e);
         }
         // 成功后内存归系统，不能再 GlobalFree。
-        if let Err(e) = SetClipboardData(u32::from(CF_DIB.0), Some(HANDLE(mem.0))) {
+        if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
             return free_err(mem, e);
         }
         Ok(())
@@ -157,5 +198,40 @@ mod tests {
         // 正高度是自下而上：DIB 的第一行是图像的第二行。
         assert_eq!(&dib[40..48], &[0, 0, 3, 255, 4, 5, 6, 255]);
         assert_eq!(&dib[48..56], &[1, 0, 0, 255, 0, 2, 0, 255]);
+    }
+
+    #[test]
+    fn unicode_text_uses_crlf_and_nul() {
+        let bytes = super::encode_cf_unicodetext("A\nB\r\nC\rD");
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            units,
+            vec![
+                u16::from(b'A'),
+                u16::from(b'\r'),
+                u16::from(b'\n'),
+                u16::from(b'B'),
+                u16::from(b'\r'),
+                u16::from(b'\n'),
+                u16::from(b'C'),
+                u16::from(b'\r'),
+                u16::from(b'\n'),
+                u16::from(b'D'),
+                0,
+            ]
+        );
+        let zh = super::encode_cf_unicodetext("你好");
+        let units: Vec<u16> = zh
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(units, vec!['你' as u16, '好' as u16, 0]);
     }
 }

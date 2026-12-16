@@ -87,6 +87,12 @@ enum Sel {
     Done(RECT),
 }
 
+/// 框选后按 T：收起遮罩并把选区图片交给主窗口去识别翻译。
+pub struct TranslateRequest {
+    pub rect: RECT,
+    pub image: Image,
+}
+
 pub struct Overlay {
     screens: Vec<Screen>,
     /// 建遮罩时各显示器的位置。弹出前和当前的比一比，不一样就说明错过了显示设置变化，要重建。
@@ -95,6 +101,9 @@ pub struct Overlay {
     bounds: RECT,
     sel: Sel,
     visible: bool,
+    request: Option<TranslateRequest>,
+    /// 按下 T 的时刻，主窗口用来记从按键到译文显示的耗时。
+    request_at: Option<Instant>,
 }
 
 /// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
@@ -161,6 +170,8 @@ impl Overlay {
             bounds,
             sel: Sel::None,
             visible: false,
+            request: None,
+            request_at: None,
         })
     }
 
@@ -320,6 +331,7 @@ impl Overlay {
             WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
                 VK_ESCAPE => self.hide(),
                 VK_RETURN => self.confirm(),
+                VK_T => self.translate(),
                 _ => {}
             },
             WM_ERASEBKGND => return Some(LRESULT(1)),
@@ -348,6 +360,33 @@ impl Overlay {
             ),
             Err(e) => eprintln!("[overlay] copy failed: {e}"),
         }
+    }
+
+    /// 选区已确定时按 T：先收起遮罩，再读回像素。读失败只记日志。
+    fn translate(&mut self) {
+        let Sel::Done(r) = self.sel else {
+            return;
+        };
+        let started = Instant::now();
+        self.hide();
+        match self.read(r) {
+            Ok(image) => {
+                self.request = Some(TranslateRequest { rect: r, image });
+                self.request_at = Some(started);
+            }
+            Err(e) => {
+                self.request_at = None;
+                eprintln!("[overlay] translate read failed: {e}");
+            }
+        }
+    }
+
+    pub fn take_request(&mut self) -> Option<TranslateRequest> {
+        self.request.take()
+    }
+
+    pub(crate) fn take_request_at(&mut self) -> Option<Instant> {
+        self.request_at.take()
     }
 
     /// 读回选区（虚拟桌面坐标）的像素。跨了几块屏幕就分别读出来再拼，不在任何屏幕上的部分是黑色。
@@ -607,7 +646,7 @@ impl Drop for Screen {
 
 /// 把遮罩设为前台窗口，Esc、回车才能收到。
 /// 返回用了哪种办法，写进日志。
-unsafe fn take_focus(hwnd: HWND) -> &'static str {
+pub(crate) unsafe fn take_focus(hwnd: HWND) -> &'static str {
     unsafe {
         let is_fg = || GetForegroundWindow() == hwnd;
         if SetForegroundWindow(hwnd).as_bool() && is_fg() {
@@ -718,7 +757,7 @@ unsafe extern "system" fn overlay_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let r = crate::app::with_app(|app| app.overlay.as_mut()?.handle(hwnd, msg, wparam, lparam));
+    let r = crate::app::with_app(|app| app.on_overlay(hwnd, msg, wparam, lparam));
     match r {
         Some(Some(r)) => r,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

@@ -8,7 +8,10 @@ mod capture;
 mod clipboard;
 mod hotkey;
 mod overlay;
+mod para;
+mod result;
 mod tray;
+mod worker;
 
 fn main() {
     redirect_log();
