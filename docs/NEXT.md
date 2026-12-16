@@ -13,7 +13,7 @@
 | 弹出优化：热启动中位数约 18ms | `c9e7e77` |
 | 多显示器：每块屏幕一个遮罩、选区可跨屏、支持转屏、显示设置变化时重建 | `51bb5db`、`79eea70`（0004） |
 | OCR 实测：`crates/ocr`（PP-OCRv5 + ONNX Runtime）、11 张测试图、测速和 Windows OCR 对照 | `ec2b490`（0005） |
-| 翻译实测：`crates/mt`（Bergamot 包成 C 接口 DLL，Rust 按需加载）、构建脚本、测速和 Google 对照、许可证 | 0006 |
+| 翻译实测：`crates/mt`（Bergamot 包成 C 接口 DLL，Rust 按需加载）、构建脚本、测速和 Google 对照、许可证 | `1104c8c`（0006） |
 
 现在的程序能做的：常驻托盘，按 Win+Shift+A 弹出冻结的暗屏，框选后回车、双击或右键复制图片到剪贴板。**OCR 库（`crates/ocr`）和翻译库（`crates/mt`）都写好、测完了，但都还没接进主程序。**
 
