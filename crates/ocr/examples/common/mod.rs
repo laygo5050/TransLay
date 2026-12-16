@@ -59,14 +59,14 @@ pub fn load_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let bgra = match info.color_type {
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-            for px in data.chunks_exact(3) {
+            for px in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
             out
         }
         png::ColorType::Rgba => {
             let mut out = Vec::with_capacity(data.len());
-            for px in data.chunks_exact(4) {
+            for px in data.as_chunks::<4>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
             out
@@ -80,7 +80,7 @@ pub fn load_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(data.len() * 2);
-            for px in data.chunks_exact(2) {
+            for px in data.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out

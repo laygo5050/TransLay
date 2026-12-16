@@ -1,6 +1,9 @@
 <#
-Puts the PP-OCRv5 models into models\ppocrv5 (det.onnx, rec.onnx, dict.txt) and checks their SHA-256.
-The models are not in git. Source: PaddleX official inference models (Apache-2.0), see crates\ocr\README.md.
+Puts the models into models\ (not in git) and checks their SHA-256:
+  models\ppocrv5\         PP-OCRv5 det.onnx, rec.onnx, dict.txt. PaddleX official inference models
+                           (Apache-2.0), see crates\ocr\README.md.
+  models\bergamot\enzh\   Firefox Translations English -> Simplified Chinese model 2.2 (MPL-2.0), downloaded
+                           from Mozilla's Remote Settings CDN (about 52 MB), plus config.yml. See crates\mt\README.md.
 
 Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-models.ps1
@@ -28,11 +31,10 @@ function Test-Sha($path, $sha) {
     (Test-Path $path) -and ((Get-FileHash -Algorithm SHA256 $path).Hash.ToLower() -eq $sha)
 }
 
-if ((Test-Sha (Join-Path $dst 'det.onnx') $items[0].Sha) -and (Test-Sha (Join-Path $dst 'rec.onnx') $items[1].Sha) -and (Test-Sha (Join-Path $dst 'dict.txt') $dictSha)) {
-    Write-Output "models already in place: $dst"
-    exit 0
-}
-
+$ocrReady = (Test-Sha (Join-Path $dst 'det.onnx') $items[0].Sha) -and (Test-Sha (Join-Path $dst 'rec.onnx') $items[1].Sha) -and (Test-Sha (Join-Path $dst 'dict.txt') $dictSha)
+if ($ocrReady) {
+    Write-Output "OCR models already in place: $dst"
+} else {
 New-Item -ItemType Directory -Force $dst | Out-Null
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('translay-models-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -71,4 +73,52 @@ try {
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
-Write-Output "models ready: $dst"
+Write-Output "OCR models ready: $dst"
+}
+
+# --- Bergamot en -> zh-Hans: Firefox Translations model 2.2 ---
+$mtDst = Join-Path $root 'models\bergamot\enzh'
+$mtBase = 'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/'
+$mtItems = @(
+    @{ Name = 'model.enzh.intgemm.alphas.bin'; File = 'a7ff7d5e-e67e-406c-a34b-a7edea35b10e.bin'; Sha = '4e5accc141373565ddc8fa1565bceaa8d0c3482a82cab8131c719ebcc6c2157c' },
+    @{ Name = 'srcvocab.enzh.spm'; File = 'ea98c52c-58dc-45d5-af23-38f2b029d020.spm'; Sha = 'bd9b65504acc6d9726dd281f7defc2adb7c2c22d0688fe2f84697de25197c8c5' },
+    @{ Name = 'trgvocab.enzh.spm'; File = 'bddbda68-d4d2-4317-a0a1-119caa47525e.spm'; Sha = 'aded6993c36e440284d11cec3f6b8aef9c0e43188a772d80be342a713adf223d' },
+    @{ Name = 'lex.50.50.enzh.s2t.bin'; File = 'da8fccc0-31df-4665-9703-96d36606e019.bin'; Sha = '4a5e5827788060f1d718a8132b69440929387514a045796e9b77f935db68c055' }
+)
+New-Item -ItemType Directory -Force $mtDst | Out-Null
+foreach ($it in $mtItems) {
+    $out = Join-Path $mtDst $it.Name
+    if (Test-Sha $out $it.Sha) { continue }
+    Write-Output "downloading $($it.Name)"
+    $part = "$out.part"
+    Invoke-WebRequest -Uri ($mtBase + $it.File) -OutFile $part -UseBasicParsing
+    if (-not (Test-Sha $part $it.Sha)) { Remove-Item $part; throw "SHA-256 mismatch for $($it.Name)" }
+    Move-Item $part $out -Force
+    Write-Output "ok $($it.Name)"
+}
+# Same settings Firefox uses (translations-engine.worker.js). Relative paths are resolved against this file.
+$config = @'
+models:
+  - model.enzh.intgemm.alphas.bin
+vocabs:
+  - srcvocab.enzh.spm
+  - trgvocab.enzh.spm
+shortlist:
+  - lex.50.50.enzh.s2t.bin
+  - false
+beam-size: 1
+normalize: 1.0
+word-penalty: 0
+max-length-break: 128
+mini-batch-words: 1024
+workspace: 128
+max-length-factor: 2.0
+skip-cost: true
+cpu-threads: 0
+quiet: true
+quiet-translation: true
+gemm-precision: int8shiftAlphaAll
+alignment: soft
+'@
+[IO.File]::WriteAllText((Join-Path $mtDst 'config.yml'), ($config -replace "`r`n", "`n"))
+Write-Output "translation model ready: $mtDst"

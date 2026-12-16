@@ -10,7 +10,7 @@
   - `windows` crate 覆盖全部 Win32 / D3D11 / DXGI 接口。ONNX Runtime 有成熟的 `ort` crate。
   - cargo 管依赖和构建，比 CMake + vcpkg 省事。
   - 编译器能挡住一大类内存错误，委托给 Grok 写的代码也更容易审查。
-  - Bergamot 是 C++ 库，以后用 C 接口包一层再链接进来，选 C++ 也一样要处理它的构建。
+  - Bergamot 是 C++ 库，用 C 接口包成 DLL 再加载（见下文"机器翻译"），选 C++ 也一样要处理它的构建。
 - **`windows` crate 用 0.62**：本机 cargo 缓存里就有，可以直接查源码核对签名。最新的 0.101 没有必要追。
 
 ## 进程和线程
@@ -46,6 +46,17 @@
 - 模型放在 `models/ppocrv5/`，不进仓库，来源见 `crates/ocr/README.md`。
 
 默认参数（8 线程、每批 1 行、关掉 memory pattern）是实测选出来的。速度、准确率和接进主程序时的做法（按 DPI 定检测缩放、拖选区时提前检测和识别、空闲后卸载引擎）见 `research/RESEARCH.md` 第 3 节。
+
+## 机器翻译（`crates/mt`，还没接进主程序）
+
+英译中，用 Firefox 的 Bergamot 引擎（C++）。分两层：
+
+- `translay_bergamot.dll`：`crates/mt/cpp/` 里的 C 接口包住上游的 `AsyncService`，由 `tools/build-bergamot.ps1` 编译（6.5MB，静态 CRT）。C++ 异常不穿过接口，错误写进调用方的缓冲区。
+- `mt` crate：运行时 `LoadLibraryW` 加载 DLL（先找 exe 所在目录，再找 `deps/bin`），核对 `tb_abi_version`，加载前检查 AVX2。`Translator` 可以跨线程共享。
+
+DLL 里绕开了上游的几个问题：创建引擎时按顺序预热每个翻译线程（同时建计算图会崩）；模型文件自己按 UTF-8 路径读进内存（上游只认 ASCII 路径）；HTML 标签在调用线程上剥、在自己的回调里恢复（上游在翻译线程里抛异常会结束进程）；提交请求加锁（上游的请求编号自增没有同步）。一个进程同一时刻只能有一个引擎。
+
+模型放在 `models/bergamot/enzh/`，不进仓库。用法、内存和节能调度的注意事项见 `crates/mt/README.md`，实测见 `research/RESEARCH.md` 第 4 节。
 
 ## 弹出流程
 

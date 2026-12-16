@@ -158,7 +158,7 @@ mod tests {
     }
 
     fn all_eq(buf: &[u8], px: [u8; 4]) -> bool {
-        buf.chunks_exact(4).all(|p| p == px)
+        buf.as_chunks::<4>().0.iter().all(|p| *p == px)
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
         src[4] = 10;
         src[8] = 20;
         src[12] = 30;
-        for p in src.chunks_exact_mut(4) {
+        for p in src.as_chunks_mut::<4>().0 {
             p[1] = 5;
             p[2] = 7;
             p[3] = 255;

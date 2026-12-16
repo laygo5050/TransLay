@@ -23,7 +23,7 @@ impl Image {
     /// 不透明的全黑图。拼接几块屏幕时打底，选区盖到显示器以外的地方就是黑色。
     pub fn black(width: u32, height: u32) -> Self {
         let mut data = vec![0u8; width as usize * height as usize * 4];
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Image {
@@ -311,7 +311,7 @@ impl Capture {
             }
             self.context.Unmap(&staging, 0);
             // 桌面复制出来的 alpha 没有意义，统一设成不透明
-            for px in data.chunks_exact_mut(4) {
+            for px in data.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
             Ok(Image {
@@ -481,7 +481,7 @@ mod tests {
     fn paste_clips_to_bounds() {
         let mut dst = Image::black(4, 3);
         let mut src = Image::black(3, 2);
-        for (i, px) in src.data.chunks_exact_mut(4).enumerate() {
+        for (i, px) in src.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = i as u8 + 1;
         }
         // 左上越界一格：src 的 (1,1) 落到 dst 的 (0,0)
@@ -498,6 +498,12 @@ mod tests {
         // 完全在外面：什么都不变
         let mut dst = Image::black(4, 3);
         dst.paste(&src, 10, 10);
-        assert!(dst.data.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(
+            dst.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
     }
 }

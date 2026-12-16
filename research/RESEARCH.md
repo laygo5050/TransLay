@@ -128,15 +128,54 @@ MiniTranslate 里的 `ocr-layout.mjs` 负责合并段落、补行首行尾漏字
 
 ## 4. 翻译
 
-| 方案 | 大小（已核实） | 特点 |
-|---|---:|---|
-| **Firefox Bergamot 英→简中（推荐默认）** | 约 52MB（模型 43.8MB） | 用 int8 和 SIMD 在 CPU 上跑，专为离线设计；简中→英约 55MB |
-| Opus-MT en-zh（现成的 CTranslate2 版） | 155.5MB | 自己转成 int8 估计约 80MB |
-| 混元 Hy-MT2-1.8B 1.25bit | 462MB | 可作为「高质量」档；需要 llama.cpp 的新 PR 才能运行 |
-| 混元 Hy-MT1.5-1.8B Q4_K_M | 1.13GB | |
-| Google 免费接口 `translate.googleapis.com/translate_a/single?client=gtx` | 0 | 准确度最高，但需要联网 |
+| 方案 | 大小（已核实） | 许可证 | 特点 |
+|---|---:|---|---|
+| **Firefox Bergamot 英→简中（默认，已实测）** | 模型约 52MB + DLL 6.5MB | MPL-2.0 | int8 在 CPU 上跑，专为离线设计；简中→英约 70MB |
+| Opus-MT en-zh（现成的 CTranslate2 版） | 155.5MB | | 自己转成 int8 估计约 80MB |
+| 混元 Hy-MT2-1.8B 1.25bit | 462MB | Apache-2.0 | 可作为「高质量」档；需要 llama.cpp 的新 PR 才能运行 |
+| 混元 Hy-MT1.5-1.8B Q4_K_M | 1.13GB | 腾讯混元社区许可 | 不覆盖欧盟、英国、韩国；月活过 1 亿要另行授权 |
+| Google 免费接口 `translate.googleapis.com/translate_a/single?client=gtx` | 0 | | 准确度最高，但需要联网 |
 
-- Bergamot 的速度、内存和译文质量还**没有实测**。估计翻译一次几十毫秒，内存约 100–200MB。模型的许可证也还没查。
+许可证（2026-12-16 查）：Firefox 的翻译模型和 mozilla/translations 代码都是 MPL-2.0。Hy-MT2-1.8B、Hy-MT2-7B 是 Apache-2.0（Hugging Face 上的 LICENSE.txt）。Hy-MT1.5-1.8B 和 Hunyuan-MT-7B 是「Tencent Hunyuan Community License」，地域上排除欧盟、英国、韩国，月活超过 1 亿要单独申请，另有使用政策。要做「高质量」档就选 Hy-MT2。
+
+### Bergamot 的构建和接入（2026-12-16）
+
+- 没有能直接用的 Windows 预编译库，自己编：mozilla/translations 的 `inference/`（bergamot-translator 0.6 + marian 分支），固定在提交 `69c16b7`。MSVC + Ninja，矩阵乘用 ruy（不要 MKL、OpenBLAS），int8 用 intgemm，`/arch:AVX2`，静态 CRT。一键脚本 `tools/build-bergamot.ps1`，上游文件一个不改，自己的目标通过 `CMAKE_PROJECT_bergamot_translator_INCLUDE` 注入。
+- 踩过的坑：上游 `/W4 /WX` 会被 ruy 头文件的警告卡住（`_CL_=/WX-`）；内置的 PCRE2 用 VS 生成器编成 Debug 版、链接不上，改为单独编 Release 版；cpuinfo 的 C 代码默认 `/MD`，和 `/MT` 混用会缺符号；marian 的 CMake 会无条件 `git submodule update --init --recursive`，要先用 `submodule.active` 限定只拉 4 个子模块，不然会把 WASM 等无关的东西全拉下来。
+- C 接口包在 `translay_bergamot.dll` 里（`crates/mt/cpp/translay_bergamot.h`），Rust 侧 `LoadLibraryW` 按需加载。DLL 6.5MB，只依赖系统 DLL。
+- **上游的崩溃**：多个翻译线程第一次翻译时同时建计算图，会访问冲突。解决：创建引擎时按顺序给每个线程各翻译一句 "Hello." 预热。
+- HTML 模式（保留 `<b>` 等标签）不能用：标签变成空标签挪到句首，是模型对齐信息的问题。
+- 上游只认 ASCII 路径：判断文件存在时按 UTF-8（Pathie），打开时却用窄字符流（按系统代码页），路径有中文就报找不到模型。DLL 改为自己用宽字符路径把配置、模型、词表、短表读进内存，再交给上游的内存加载接口（Firefox 的 WASM 版也是这样加载），速度和内存不变。
+- 一个进程同一时刻只能有一个引擎：上游每个引擎都注册同名的全局日志器，第二个会失败。DLL 提前检查并返回清楚的错误。
+
+### Bergamot 实测（i5-13400，6 大核 + 4 小核，32GB）
+
+**大小核调度影响很大**：没有前台窗口的进程会被 Windows 放到小核上。整屏 7 段文档默认要 520–580ms，关掉本进程的节能调度（`SetProcessInformation(ProcessPowerThrottling)`，把 `EXECUTION_SPEED` 节流关掉）后 186–200ms，和绑在大核上一样。**TransLay 启动时就要关掉它**，OCR 也会受影响（第 3 节的 OCR 数字是在没有大小核的 Ryzen 上测的）。以下数字都是关掉之后的。
+
+| 项目 | 1 个翻译线程 | 2 个 | 4 个 |
+|---|---:|---:|---:|
+| 创建引擎（读模型 + 预热） | 172ms | 252ms | 473ms |
+| 整屏：7 段文档（约 1000 字符）一次传入 | 190ms | 166ms | 94ms |
+| 整屏：15 条界面文字和对话框 | 107ms | 122ms | 82ms |
+| 整屏：长段落拆成 5 句 | 115ms | 106ms | 49ms |
+| 物理内存（工作集）峰值 | 296MB | 384MB | 635MB |
+| 提交内存（私有） | 395MB | 768MB | 1508MB |
+| 释放引擎后的私有内存 | 6MB | 8MB | 10MB |
+
+- 单句（1 个线程，热）：界面短语 5–10ms；对话框句子（60–90 字符）11–16ms；文档段落（70–210 字符）14–40ms；674 字符的长段落 103ms。大致每毫秒 6–7 个字符。加载 DLL 7ms，创建引擎后第一次翻译不再额外慢。
+- 多线程只对一次传入多段有用，单句不会变快。2 个线程收益很小，4 个快一倍但内存翻倍。`mini-batch-words` 改成 256 没有明显变化。**建议 1 个线程**。
+- 内存：每个线程约 130MB 物理内存。提交内存虚高，是因为 marian 的工作区每次按 128MB 申请（WASM 版是 1MB），可以给上游打补丁改小。`workspace` 设成 1–128 都没区别；去掉短表反而更慢（264ms），内存不变。
+- 线程数、批大小、对齐方式不同时译文完全相同。
+
+**译文质量**（32 条语料，和 Google 比 chrF 平均 59.05）：
+
+- 界面、对话框、网页、聊天句子：可用，多数和 Google 只差措辞（「查看更新」/「检查更新」、「此应用的新版本可供使用」）。
+- 技术和长句偏弱：「桌面重复」（Desktop duplication）、「可区分的二进制网络」（differentiable binarization）、「内存被懒洋洋地分配」、长段落最后一句译乱。
+- 原始输出是半角标点、句号后还带空格，要后处理（`mt::fix_zh_punct`）。
+- 引号会丢：`"Hello," she said. "It's 3:30 pm, isn't it?"` 译成「“你好，”她说。现在是下午3点半，不是吗？」，第二对引号整个没了。
+
+### 其他翻译方案
+
 - Google 接口今天实测：首次请求 6.1 秒，之后 0.43 和 0.61 秒；短时间连发后 39 次全部被限流（429）；后来又出现 10 秒连不上。结论：不能只靠 Google，只适合作为可选的在线翻译。
 - MiniTranslate 以前在远程 T4 上用过 Hy-MT3-7B，太重，后来删掉了。
 
@@ -147,13 +186,13 @@ MiniTranslate 里的 `ocr-layout.mjs` 负责合并段落、补行首行尾漏字
 - **按下热键时就并行做准备**：加载 OCR 和翻译模型，预先连上 Google，这样框选的 0.5–1 秒不会浪费。
 - **译文分两步出**：先显示本地 Bergamot 译文，Google 结果到了再替换；Google 失败、被限流或超时就只保留本地译文。一张截图只发一个请求。
 - **内存**：按热键时加载模型，空闲 5–15 分钟后卸载，平时后台只是一个很小的进程。
-- **体积目标**：程序约 5MB、ONNX Runtime 约 22MB（实测，静态链接）、OCR 模型约 21MB、Bergamot 约 52MB，合计约 100MB；如果做中英互译，约 155MB。
+- **体积目标**：程序约 5MB、ONNX Runtime 约 22MB（实测，静态链接）、OCR 模型约 21MB、Bergamot 约 52MB 加 DLL 6.5MB，合计约 107MB；如果做中英互译，约 177MB。
 
 ## 6. 待办 / 未验证
 
 1. ~~原生 ONNX Runtime 跑 PP-OCRv5 的速度，以及和 Windows 自带 OCR 的速度、准确率对比~~ 已做（2026-12-16），见第 3 节。还没做：DirectML 在核显上为什么会让显卡重置；int8 量化（需要 Python 工具链）
-2. Bergamot 原生版的速度、内存和译文质量，和 Google 对比
-3. 查 Bergamot 模型、混元模型的许可证（PP-OCRv5 模型是 Apache-2.0，已查）
+2. ~~Bergamot 原生版的速度、内存和译文质量，和 Google 对比~~ 已做（2026-12-16），见第 4 节。还没做：给 marian 打补丁减小 128MB 的工作区申请；简中→英模型
+3. ~~查 Bergamot 模型、混元模型的许可证~~ 已查（2026-12-16），见第 4 节。PP-OCRv5 模型是 Apache-2.0
 4. ~~多显示器、每块屏幕缩放比例不同时的处理~~ 已做（2026-12-15），做法见 docs/ARCHITECTURE.md 的"多显示器"。两块显卡、HDR 还没在真机上验证
 5. Present 偶尔要等约 20ms，可以试试可等待交换链或 DirectComposition
 

@@ -11,5 +11,8 @@ node_modules/
 *.pdb
 *.ilk
 
+# 第三方源码和构建产物（Bergamot 等），由 tools/build-bergamot.ps1 准备
+deps/
+
 # 模型文件太大，不进仓库；来源和准备方法见 crates/ocr/README.md
 models/
