@@ -381,6 +381,7 @@ fn print_table(combo: &Combo, rows: &[Row]) {
 fn backend_name(backend: Backend) -> &'static str {
     match backend {
         Backend::Cpu => "cpu",
+        #[cfg(feature = "directml")]
         Backend::DirectMl => "dml",
     }
 }
@@ -454,7 +455,10 @@ fn parse_backends(s: &str) -> Result<Vec<Backend>, String> {
     s.split(',')
         .map(|p| match p {
             "cpu" => Ok(Backend::Cpu),
+            #[cfg(feature = "directml")]
             "dml" => Ok(Backend::DirectMl),
+            #[cfg(not(feature = "directml"))]
+            "dml" => Err("未启用 directml feature".into()),
             other => Err(format!("未知后端 {other}")),
         })
         .collect()

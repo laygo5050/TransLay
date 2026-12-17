@@ -16,8 +16,9 @@ use crate::gfx::Gfx;
 use crate::layout::{self, Block, Part};
 use crate::{paint, para};
 
-/// 距离最后一次 prepare 或 process 这么久，就释放两个引擎。
-const IDLE: Duration = Duration::from_secs(5 * 60);
+/// 距离最后一次 prepare 或 process 这么久，就释放两个引擎。两个模型加起来要占几百 MB；
+/// 重新加载约 1 秒，但每次弹出遮罩都会先 prepare，加载在用户拖选区的时候就做完了，所以可以放得勤一些。
+const IDLE: Duration = Duration::from_secs(2 * 60);
 
 pub struct Job {
     pub id: u64,
@@ -473,6 +474,7 @@ impl Engines {
                         rects.len(),
                         elapsed_ms(t)
                     );
+                    crate::mem::log("after precompute det");
                     pc.boxes = Some(rects);
                 }
                 Err(e) => {
@@ -772,6 +774,8 @@ impl Engines {
         self.mt = None;
         self.last_used = None;
         eprintln!("[worker] idle release");
+        crate::mem::compact_heap();
+        crate::mem::log("models released");
     }
 }
 

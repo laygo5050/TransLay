@@ -172,7 +172,8 @@ impl Capture {
         Ok(())
     }
 
-    /// 抓一帧存到 `self.frame`，返回 true。`timeout_ms` 内画面没有变化就保留上一帧，返回 false。
+    /// 抓一帧存到 `self.frame`，返回 true。`timeout_ms` 内画面没有变化（或者只有鼠标指针变了）
+    /// 就保留上一帧，返回 false。刚建好时 `frame` 是 None，直到抓到第一帧真正的桌面画面。
     /// 显示器的分辨率、方向或位置变了会返回错误，这时要整个重建，不能沿用这个 Capture。
     pub fn grab(&mut self, timeout_ms: u32) -> Result<bool> {
         let mut retried = false;
@@ -186,15 +187,22 @@ impl Capture {
             let timeout = if retried { 100 } else { timeout_ms };
             match unsafe { dup.AcquireNextFrame(timeout, &mut info, &mut res) } {
                 Ok(()) => {
+                    // LastPresentTime 为 0 表示这一帧只有鼠标指针变了，桌面画面没更新。
+                    // 刚建好的复制（启动、休眠唤醒）第一帧常常就是这样，纹理里还是全黑，不能当截图；
+                    // 已经有画面时，画面也没变，留着上一帧就行，省一次整屏复制
+                    let image = info.LastPresentTime != 0;
                     let stored = match res {
-                        Some(r) => r.cast::<ID3D11Texture2D>().and_then(|t| self.store(&t)),
+                        Some(r) if image => {
+                            r.cast::<ID3D11Texture2D>().and_then(|t| self.store(&t))
+                        }
+                        Some(_) => Ok(()),
                         None => Err(E_POINTER.into()),
                     };
                     unsafe {
                         let _ = dup.ReleaseFrame();
                     }
                     stored?;
-                    return Ok(true);
+                    return Ok(image);
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
                 // 切换桌面（UAC、锁屏）和显示设置变化都会让复制失效。前者重建复制就行；

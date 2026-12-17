@@ -42,6 +42,8 @@ pub const WM_APP_RESULT: u32 = WM_APP + 3;
 pub const WM_APP_SAVE: u32 = WM_APP + 4;
 /// 遮罩显示后在下一条消息读回当前屏幕，交给后台线程提前检测文字。
 pub const WM_APP_PRECOMPUTE: u32 = WM_APP + 5;
+/// 遮罩休眠时，钩子线程看到 Win+Shift 按下就发这条，主窗口提前重建遮罩。
+pub const WM_APP_PREWARM: u32 = WM_APP + 6;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
@@ -49,6 +51,13 @@ const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 const TIMER_REBUILD: usize = 1;
 /// 最后一次显示设置变化通知之后等这么久再重建。
 const REBUILD_DELAY_MS: u32 = 1000;
+/// 遮罩收起后开始计时，到点进入深度休眠。
+const TIMER_SLEEP: usize = 2;
+/// 深度休眠：遮罩收起这么久没再用，就把整个遮罩（D3D 设备、桌面复制、每块屏幕的交换链和截屏纹理、
+/// 按钮栏和画布窗口）释放掉，只留钩子、托盘和贴图。常驻时这些要占几百 MB（显卡驱动的缓冲 + 每块屏幕
+/// 4 张整屏纹理），休眠后进程只剩十几 MB。代价是下一次弹出要先重建；按下 Win+Shift 时就开始重建，
+/// 大部分耗时能藏在按 A 之前。连续截图时一直不休眠，弹出速度不受影响。
+const SLEEP_AFTER_MS: u32 = 60_000;
 
 pub struct App {
     hinst: HINSTANCE,
@@ -67,6 +76,12 @@ pub struct App {
     precompute_active: bool,
     online_mt: bool,
     worker: Worker,
+    /// 遮罩因为闲置被释放了（深度休眠）。和重建失败导致的 overlay 为 None 区分开。
+    asleep: bool,
+    /// 休眠定时器正在计时。
+    sleep_armed: bool,
+    /// 收起多久后休眠。默认 SLEEP_AFTER_MS；测速时用环境变量 TRANSLAY_SLEEP_MS 改短。
+    sleep_after_ms: u32,
 }
 
 thread_local! {
@@ -126,8 +141,17 @@ pub fn run() -> Result<()> {
                 precompute_active: false,
                 online_mt: true,
                 worker,
+                asleep: false,
+                sleep_armed: false,
+                sleep_after_ms: std::env::var("TRANSLAY_SLEEP_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(SLEEP_AFTER_MS),
             })
         });
+        // 启动时建好的遮罩如果一直没用，到点也休眠
+        with_app(|app| app.update_sleep_timer());
+        crate::mem::log("ready");
 
         // --show：启动完成后立刻弹出遮罩，用来测冷启动
         if std::env::args().any(|a| a == "--show") {
@@ -187,6 +211,7 @@ impl App {
             let Some(o) = &mut self.overlay else { return };
             match o.show() {
                 Ok(()) => {
+                    self.update_sleep_timer();
                     self.precompute_session = self.precompute_session.wrapping_add(1);
                     self.precompute_active = false;
                     self.worker.prepare();
@@ -325,6 +350,8 @@ impl App {
     }
 
     fn sync_precompute(&mut self) {
+        // 每次遮罩相关的消息处理完都会走到这里，顺便看遮罩是不是刚收起
+        self.update_sleep_timer();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -337,6 +364,51 @@ impl App {
         }
         if let Some(rect) = overlay.take_precompute_hint() {
             self.worker.precompute_hint(self.precompute_session, rect);
+        }
+    }
+
+    /// 遮罩建好但收着时开始休眠倒计时，显示出来就停。已经在计时就不重置，从收起那一刻算起。
+    fn update_sleep_timer(&mut self) {
+        let idle = self.overlay.as_ref().is_some_and(|o| !o.is_visible());
+        if idle == self.sleep_armed {
+            return;
+        }
+        unsafe {
+            if idle {
+                SetTimer(Some(self.main), TIMER_SLEEP, self.sleep_after_ms, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_SLEEP);
+            }
+        }
+        self.sleep_armed = idle;
+    }
+
+    /// 深度休眠：释放整个遮罩，见 SLEEP_AFTER_MS。
+    fn sleep(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_SLEEP);
+        }
+        self.sleep_armed = false;
+        // 计时期间又弹出了（定时器消息已经排在队列里）或者遮罩已经没了，都不用休眠
+        if self.overlay.as_ref().is_none_or(|o| o.is_visible()) {
+            return;
+        }
+        if self.precompute_active {
+            self.precompute_active = false;
+            self.worker.cancel_precompute();
+        }
+        self.overlay = None;
+        self.asleep = true;
+        crate::hotkey::arm_prewarm(true);
+        crate::mem::compact_heap();
+        crate::mem::log("overlay asleep");
+    }
+
+    /// 休眠中按下了 Win+Shift：多半马上要按 A，先把遮罩建起来。
+    fn on_prewarm(&mut self) {
+        if self.asleep && self.overlay.is_none() {
+            eprintln!("[app] prewarm on Win+Shift");
+            self.rebuild_overlay();
         }
     }
 
@@ -420,6 +492,11 @@ impl App {
     /// 等设置稳定下来再重建：切换过程中会连续来好几次通知，那时 DXGI 看到的布局也可能还没更新。
     /// 这期间按热键会当场重建，不用等。
     fn on_display_change(&mut self) {
+        // 休眠时没有遮罩要扔，也不用重建：下次弹出时本来就按当时的显示器新建
+        if self.asleep {
+            eprintln!("[app] display changed while asleep");
+            return;
+        }
         eprintln!("[app] display changed, rebuild in {REBUILD_DELAY_MS}ms");
         if self.precompute_active {
             self.precompute_active = false;
@@ -427,18 +504,26 @@ impl App {
         }
         self.overlay = None;
         unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_SLEEP);
             SetTimer(Some(self.main), TIMER_REBUILD, REBUILD_DELAY_MS, None);
         }
+        self.sleep_armed = false;
     }
 
     fn on_timer(&mut self, id: usize) -> bool {
-        if id != TIMER_REBUILD {
-            return false;
+        match id {
+            TIMER_REBUILD => {
+                if self.overlay.is_none() && !self.asleep {
+                    self.rebuild_overlay();
+                }
+                true
+            }
+            TIMER_SLEEP => {
+                self.sleep();
+                true
+            }
+            _ => false,
         }
-        if self.overlay.is_none() {
-            self.rebuild_overlay();
-        }
-        true
     }
 
     /// 截屏和交换链都按当前的显示器重建。先释放旧的，再建新的，
@@ -457,6 +542,9 @@ impl App {
                     o.screen_count()
                 );
                 self.overlay = Some(o);
+                self.asleep = false;
+                crate::hotkey::arm_prewarm(false);
+                self.update_sleep_timer();
             }
             Err(e) => eprintln!("[app] rebuild overlay failed: {e}"),
         }
@@ -576,6 +664,7 @@ unsafe extern "system" fn main_proc(
         WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
         WM_APP_RESULT => with_app(|app| app.on_worker_result()),
         WM_APP_PRECOMPUTE => with_app(|app| app.on_precompute(wparam.0 as u64)),
+        WM_APP_PREWARM => with_app(|app| app.on_prewarm()),
         WM_DISPLAYCHANGE => with_app(|app| app.on_display_change()),
         WM_TIMER => with_app(|app| app.on_timer(wparam.0).then_some(())).flatten(),
         WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),

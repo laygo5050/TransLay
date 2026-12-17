@@ -6,6 +6,7 @@
 //! 显存也只占各屏幕大小之和，不是外接矩形那么大。
 //!
 //! 设备、交换链、着色器都在启动时建好，所以弹出时只需要抓一帧、画一次。
+//! 收起后闲置一段时间，主窗口会把整个遮罩释放掉（深度休眠，见 app.rs），下次按热键或按下 Win+Shift 时再建。
 //! 按键到屏幕出现画面的时间（60Hz 屏实测中位数约 20ms）主要取决于 DWM 在哪次刷新合成，
 //! 再压缩程序内的耗时也不会更早出现，见 docs/ARCHITECTURE.md 的"性能实测"。
 
@@ -83,6 +84,20 @@ struct Params {
 struct Shaders {
     vs: Vec<u8>,
     ps: Vec<u8>,
+}
+
+/// 第一次建遮罩时编译，之后休眠唤醒、显示设置变化重建都直接用，省掉每次几毫秒的编译。
+static SHADERS: std::sync::OnceLock<Shaders> = std::sync::OnceLock::new();
+
+fn shaders() -> Result<&'static Shaders> {
+    if let Some(s) = SHADERS.get() {
+        return Ok(s);
+    }
+    let compiled = Shaders {
+        vs: compile(s!("vs"), s!("vs_4_0"))?,
+        ps: compile(s!("ps"), s!("ps_4_0"))?,
+    };
+    Ok(SHADERS.get_or_init(|| compiled))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -165,19 +180,18 @@ struct Screen {
 
 impl Overlay {
     pub fn new(hinst: HINSTANCE) -> Result<Self> {
+        let t0 = Instant::now();
         // 先记布局再枚举 DXGI：万一两者之间显示设置变了，弹出前的比对会发现
         let layout = capture::monitor_rects();
         let caps = capture::capture_all()?;
+        let t_caps = Instant::now();
         unsafe { register_class(hinst)? };
-        let shaders = Shaders {
-            vs: compile(s!("vs"), s!("vs_4_0"))?,
-            ps: compile(s!("ps"), s!("ps_4_0"))?,
-        };
+        let shaders = shaders()?;
         let mut screens = Vec::new();
         let mut last_err = None;
         for cap in caps {
             let name = cap.name.clone();
-            match unsafe { Screen::new(hinst, cap, &shaders) } {
+            match unsafe { Screen::new(hinst, cap, shaders) } {
                 Ok(s) => screens.push(s),
                 Err(e) => {
                     eprintln!("[overlay] skip {name}: {e}");
@@ -188,14 +202,19 @@ impl Overlay {
         if screens.is_empty() {
             return Err(last_err.unwrap_or_else(|| E_FAIL.into()));
         }
-        let t_gfx = Instant::now();
+        let t_screens = Instant::now();
         let gfx = Rc::new(Gfx::new()?);
-        eprintln!(
-            "[overlay] gfx in {:.1}ms",
-            t_gfx.elapsed().as_secs_f64() * 1000.0
-        );
         let toolbar = Toolbar::new(hinst, gfx.clone())?;
         let board = Board::new(hinst, gfx.clone())?;
+        let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+        let t_end = Instant::now();
+        eprintln!(
+            "[overlay] built: capture {:.1} | screens {:.1} | ui {:.1} | total {:.1} ms",
+            ms(t0, t_caps),
+            ms(t_caps, t_screens),
+            ms(t_screens, t_end),
+            ms(t0, t_end)
+        );
         let mut bounds = screens[0].cap.rect;
         for s in &screens {
             let r = s.cap.rect;
@@ -288,6 +307,15 @@ impl Overlay {
         for s in &mut self.screens {
             // 抓不到就不弹：显示上一次的旧画面会误导用户
             s.cap.grab(0)?;
+            // 刚唤醒、预热时还没等到桌面画面：再等几帧。等不到也不弹，免得显示一屏黑
+            let mut tries = 0;
+            while s.cap.frame.is_none() && tries < 5 {
+                s.cap.grab(20)?;
+                tries += 1;
+            }
+            if s.cap.frame.is_none() {
+                return Err(Error::new(DXGI_ERROR_WAIT_TIMEOUT, "还没抓到桌面画面"));
+            }
         }
         let t1 = Instant::now();
         self.sel = Sel::None;

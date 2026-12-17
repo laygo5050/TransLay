@@ -12,6 +12,7 @@ mod gfx;
 mod google;
 mod hotkey;
 mod layout;
+mod mem;
 mod overlay;
 mod paint;
 mod para;

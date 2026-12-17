@@ -3,6 +3,7 @@
 //! 先试 `RegisterHotKey`。这个组合被系统预留，通常会失败（错误 1409），失败了再改用低级键盘钩子
 //! （`WH_KEYBOARD_LL`）截获它。钩子装在单独的线程上，回调里只给主窗口发消息就返回：
 //! 回调慢了会拖慢全系统的键盘输入，超时太多次系统还会悄悄移除钩子。
+//! 遮罩深度休眠时，钩子还会在 Win+Shift 按下的那一刻提前通知主窗口重建（`arm_prewarm`）。
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -20,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, Result};
 
-use crate::app::WM_APP_HOTKEY;
+use crate::app::{WM_APP_HOTKEY, WM_APP_PREWARM};
 
 const HOTKEY_ID: i32 = 1;
 const VK_A: u32 = 0x41;
@@ -35,6 +36,9 @@ static SWALLOWING: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// 最近一次截获热键的时刻：EPOCH 之后的纳秒数 + 1，0 表示没有待处理的按键。
 static PRESSED_AT: AtomicU64 = AtomicU64::new(0);
+/// 遮罩在深度休眠时为 true：一看到 Win+Shift 按下（还没按 A）就通知主窗口提前重建，
+/// 把重建的耗时藏进按 A 之前的那段时间。通知一次就清掉，主窗口再次休眠时重新打开。
+static PREWARM: AtomicBool = AtomicBool::new(false);
 
 pub enum Hotkey {
     Registered(HWND),
@@ -130,9 +134,23 @@ fn hook_thread(tx: mpsc::Sender<std::result::Result<u32, HRESULT>>) {
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if down
+            && PREWARM.load(Ordering::Relaxed)
+            && combo_pressing(k.vkCode)
+            && PREWARM.swap(false, Ordering::Relaxed)
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(TARGET.load(Ordering::Acquire))),
+                    WM_APP_PREWARM,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         // 注入的按键（SendInput）也处理，自动化测试靠它；自己补发的 VK_NOOP 不是 A，不会进来
         if k.vkCode == VK_A {
-            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             if down && SWALLOWING.load(Ordering::Relaxed) {
                 return LRESULT(1); // 按住不放时的自动重复，不再触发
             }
@@ -170,6 +188,24 @@ fn combo_held() -> bool {
         && key_down(VK_SHIFT)
         && !key_down(VK_CONTROL)
         && !key_down(VK_MENU)
+}
+
+/// 正在按下的键 `vk` 让 Win 和 Shift 都处于按住状态（Ctrl、Alt 没按）。
+/// 钩子回调里 GetAsyncKeyState 还没反映这次按下，所以 `vk` 本身要单独算。
+fn combo_pressing(vk: u32) -> bool {
+    let is = |v: VIRTUAL_KEY| vk == u32::from(v.0);
+    let win = is(VK_LWIN) || is(VK_RWIN);
+    let shift = is(VK_LSHIFT) || is(VK_RSHIFT) || is(VK_SHIFT);
+    (win || shift)
+        && (win || key_down(VK_LWIN) || key_down(VK_RWIN))
+        && (shift || key_down(VK_SHIFT))
+        && !key_down(VK_CONTROL)
+        && !key_down(VK_MENU)
+}
+
+/// 打开或关闭"按下 Win+Shift 就提前重建遮罩"。只在钩子方式下有效。
+pub fn arm_prewarm(on: bool) {
+    PREWARM.store(on, Ordering::Relaxed);
 }
 
 /// 取走最近一次热键按下到现在的毫秒数（只有钩子方式有）。取过一次就清零。

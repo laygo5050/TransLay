@@ -5,9 +5,12 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-# 静态链接 ONNX Runtime 1.31（构建时从 cdn.pyke.io 下载预编译库并校验 SHA-256），带 CPU 和 DirectML 后端
-ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+# 静态链接 ONNX Runtime 1.31（构建时从 cdn.pyke.io 下载预编译库并校验 SHA-256）。默认只链 CPU。
+ort = { version = "=2.0.0-rc.15" }
 ndarray = "0.17"
+
+[features]
+directml = ["ort/directml"]
 
 [dev-dependencies]
 png = "0.18"

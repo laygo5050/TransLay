@@ -1,5 +1,10 @@
 // Hotkey -> first dimmed frame latency, timed with DXGI Desktop Duplication present timestamps.
-// Usage: popup_bench.exe <translay.exe> <rounds> [cold]
+// Usage: popup_bench.exe <translay.exe> <rounds> [cold | sleep [gap_ms]]
+//   hot (default): TransLay keeps its overlay ready between rounds.
+//   cold:  every round starts a new TransLay with --show.
+//   sleep: TransLay runs with TRANSLAY_SLEEP_MS=3000 and each round waits until the overlay has gone
+//          to deep sleep. gap_ms > 0 holds Win+Shift that long before pressing A (like a person does),
+//          so the prewarm on Win+Shift can hide part of the rebuild. Time is measured from the A press.
 #include "common.h"
 #include <string>
 #include <tlhelp32.h>
@@ -11,6 +16,8 @@ static const int SP = 8;
 static POINT spots[2];
 static double lastVal = -1;
 static std::string g_exe;
+static const int SLEEP_MS = 3000;   // passed to TransLay in sleep mode
+static int g_gap = 0;               // sleep mode: ms between Win+Shift down and A down
 
 static void Pump() {
     MSG m;
@@ -70,6 +77,13 @@ static void Send(std::initializer_list<std::pair<WORD, bool>> keys) {
     for (auto it = keys.end(); it != keys.begin();) { --it; add(it->first, it->second, true); }
     UINT n = SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
     if (n != in.size()) printf("  [SendInput sent %u/%zu, err %lu]\n", n, in.size(), GetLastError());
+}
+
+// One key event (down or up), for sequences with a pause in between.
+static void SendKey(WORD vk, bool ext, bool up) {
+    INPUT i{}; i.type = INPUT_KEYBOARD; i.ki.wVk = vk; i.ki.wScan = (WORD)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
+    i.ki.dwFlags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
+    if (SendInput(1, &i, sizeof(INPUT)) != 1) printf("  [SendInput failed, err %lu]\n", GetLastError());
 }
 
 struct Result { std::string mode; double first, settled, fin; bool ok; };
@@ -144,17 +158,30 @@ static Result Trial(const std::string& mode) {
     if (mode == "cold") EnsureStopped();
     // Cursor selects which screen TransLay activates; measure that screen.
     SetCursorPos((dx.rect.left + dx.rect.right) / 2, (dx.rect.top + dx.rect.bottom) / 2);
-    Drain(700);
+    // sleep mode: the overlay was hidden at the end of the previous round; wait past the sleep timer
+    Drain(mode == "sleep" ? SLEEP_MS + 2000 : 700);
     if (GetForegroundWindow() != hwnd) printf("  [foreground is not the white window: %s]\n", FgName().c_str());
     std::string cmd;
     STARTUPINFOA si{};
     if (mode == "cold") { cmd = "\"" + g_exe + "\" --show"; si.cb = sizeof si; }
     double base = lastVal;
     PROCESS_INFORMATION pi{};
+    bool gapped = mode == "sleep" && g_gap > 0;
+    if (gapped) {
+        SendKey(VK_LWIN, true, false);
+        SendKey(VK_SHIFT, false, false);
+        Sleep(g_gap);
+    }
     LONGLONG t0 = Qpc();
     if (mode == "cold") {
         if (!CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
             printf("  [CreateProcess failed %lu]\n", GetLastError());
+    }
+    else if (gapped) {
+        SendKey('A', false, false);
+        SendKey('A', false, true);
+        SendKey(VK_SHIFT, false, true);
+        SendKey(VK_LWIN, true, true);
     }
     else Send({ {VK_LWIN, true}, {VK_SHIFT, false}, {'A', false} });
     std::vector<std::pair<double, double>> s;
@@ -231,7 +258,7 @@ static int WaitIdle() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { printf("usage: popup_bench.exe <translay.exe> <rounds> [cold]\n"); return 1; }
+    if (argc < 3) { printf("usage: popup_bench.exe <translay.exe> <rounds> [cold | sleep [gap_ms]]\n"); return 1; }
     char full[MAX_PATH];
     DWORD nn = GetFullPathNameA(argv[1], MAX_PATH, full, nullptr);
     if (nn == 0 || nn >= MAX_PATH) { printf("bad path\n"); return 1; }
@@ -242,6 +269,12 @@ int main(int argc, char** argv) {
     }
     int rounds = atoi(argv[2]);
     bool cold = argc > 3 && std::string(argv[3]) == "cold";
+    bool sleepMode = argc > 3 && std::string(argv[3]) == "sleep";
+    if (sleepMode && argc > 4) g_gap = atoi(argv[4]);
+    if (sleepMode) {
+        // inherited by the TransLay process started below
+        SetEnvironmentVariableA("TRANSLAY_SLEEP_MS", std::to_string(SLEEP_MS).c_str());
+    }
 
     int idle = WaitIdle();
     if (idle != 0) return idle;
@@ -256,7 +289,9 @@ int main(int argc, char** argv) {
     DEVMODEA dm{}; dm.dmSize = sizeof dm; EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm);
     printf("measured monitor (%d,%d)-(%d,%d), %d monitor(s)\n",
            (int)dx.rect.left, (int)dx.rect.top, (int)dx.rect.right, (int)dx.rect.bottom, MonitorCount());
-    printf("output %dx%d @ %luHz, rounds=%d%s\n", dx.W, dx.H, dm.dmDisplayFrequency, rounds, cold ? " cold" : "");
+    printf("output %dx%d @ %luHz, rounds=%d%s", dx.W, dx.H, dm.dmDisplayFrequency, rounds, cold ? " cold" : "");
+    if (sleepMode) printf(" sleep (TRANSLAY_SLEEP_MS=%d, gap %d ms)", SLEEP_MS, g_gap);
+    printf("\n");
     fflush(stdout);
 
     WNDCLASSA wc{}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandle(nullptr);
@@ -287,7 +322,7 @@ int main(int argc, char** argv) {
         Sleep(1000);
     }
 
-    const char* mode = cold ? "cold" : "hot";
+    const char* mode = cold ? "cold" : sleepMode ? "sleep" : "hot";
     std::vector<Result> rs;
     for (int i = 0; i < rounds; i++) {
         printf("round %2d: ", i + 1);

@@ -160,48 +160,103 @@ fn report_softmax(already: bool) {
     }
 }
 
+fn argmax(row: &[f32]) -> (usize, f32) {
+    let mut best_i = 0usize;
+    let mut best_p = row[0];
+    for (i, &p) in row.iter().enumerate().skip(1) {
+        if p > best_p {
+            best_p = p;
+            best_i = i;
+        }
+    }
+    (best_i, best_p)
+}
+
+struct CtcAcc<'a> {
+    dict: &'a [String],
+    text: String,
+    sum: f32,
+    kept: u32,
+    prev: usize,
+}
+
+impl<'a> CtcAcc<'a> {
+    fn new(dict: &'a [String]) -> Self {
+        Self {
+            dict,
+            text: String::new(),
+            sum: 0.0,
+            kept: 0,
+            prev: usize::MAX,
+        }
+    }
+
+    fn push(&mut self, best_i: usize, best_p: f32) {
+        if best_i == self.prev {
+            return;
+        }
+        self.prev = best_i;
+        if best_i == 0 {
+            return;
+        }
+        let space = self.dict.len() + 1;
+        if best_i == space {
+            self.text.push(' ');
+        } else if (1..=self.dict.len()).contains(&best_i) {
+            self.text.push_str(&self.dict[best_i - 1]);
+        }
+        self.sum += best_p;
+        self.kept += 1;
+    }
+
+    fn finish(self) -> (String, f32) {
+        let conf = if self.kept == 0 {
+            0.0
+        } else {
+            self.sum / self.kept as f32
+        };
+        (self.text.trim().to_string(), conf)
+    }
+}
+
 /// 下标 0 是空白，1..=dict.len() 是字典（从 1 数），dict.len()+1 是空格。
 pub(crate) fn ctc_decode(probs: &[f32], classes: usize, dict: &[String]) -> (String, f32) {
     if classes == 0 || probs.is_empty() {
         return (String::new(), 0.0);
     }
     let steps = probs.len() / classes;
-    let space = dict.len() + 1;
-    let mut text = String::new();
-    let mut sum = 0.0f32;
-    let mut kept = 0u32;
-    let mut prev = usize::MAX;
+    let mut acc = CtcAcc::new(dict);
     for t in 0..steps {
-        let row = &probs[t * classes..(t + 1) * classes];
-        let mut best_i = 0usize;
-        let mut best_p = row[0];
-        for (i, &p) in row.iter().enumerate().skip(1) {
-            if p > best_p {
-                best_p = p;
-                best_i = i;
-            }
-        }
-        if best_i == prev {
-            continue;
-        }
-        prev = best_i;
-        if best_i == 0 {
-            continue;
-        }
-        if best_i == space {
-            text.push(' ');
-        } else if (1..=dict.len()).contains(&best_i) {
-            text.push_str(&dict[best_i - 1]);
-        }
-        sum += best_p;
-        kept += 1;
+        let (best_i, best_p) = argmax(&probs[t * classes..(t + 1) * classes]);
+        acc.push(best_i, best_p);
     }
-    let conf = if kept == 0 { 0.0 } else { sum / kept as f32 };
-    (text.trim().to_string(), conf)
+    acc.finish()
+}
+
+/// 输出还是 logits 时，每个时间步复制 `classes` 个数做 softmax，不整块复制。
+fn ctc_decode_logits(
+    logits: &[f32],
+    classes: usize,
+    dict: &[String],
+    row: &mut [f32],
+) -> (String, f32) {
+    if classes == 0 || logits.is_empty() {
+        return (String::new(), 0.0);
+    }
+    let steps = logits.len() / classes;
+    let mut acc = CtcAcc::new(dict);
+    for t in 0..steps {
+        let src = &logits[t * classes..(t + 1) * classes];
+        row.copy_from_slice(src);
+        softmax(row);
+        let (best_i, best_p) = argmax(row);
+        acc.push(best_i, best_p);
+    }
+    acc.finish()
 }
 
 pub(crate) fn decode_batch(
-    data: &mut [f32],
+    data: &[f32],
     shape: &[i64],
     dict: &[String],
 ) -> crate::Result<Vec<(String, f32)>> {
@@ -222,16 +277,27 @@ pub(crate) fn decode_batch(
     }
     let already = steps == 0 || is_probability(&data[..classes]);
     report_softmax(already);
-    if !already {
-        for row in data.chunks_exact_mut(classes) {
-            softmax(row);
-        }
-    }
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let start = i * steps * classes;
-        let end = start + steps * classes;
-        out.push(ctc_decode(&data[start..end], classes, dict));
+    if already {
+        for i in 0..n {
+            let start = i * steps * classes;
+            out.push(ctc_decode(
+                &data[start..start + steps * classes],
+                classes,
+                dict,
+            ));
+        }
+    } else {
+        let mut row = vec![0.0f32; classes];
+        for i in 0..n {
+            let start = i * steps * classes;
+            out.push(ctc_decode_logits(
+                &data[start..start + steps * classes],
+                classes,
+                dict,
+                &mut row,
+            ));
+        }
     }
     Ok(out)
 }

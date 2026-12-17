@@ -32,7 +32,19 @@ pub struct Image<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Cpu,
+    #[cfg(feature = "directml")]
     DirectMl,
+}
+
+/// 检测会话怎么用 CPU 内存池。识别会话仍看 `arena` 和 `mem_pattern`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetArena {
+    /// 用内存池，检测结束后不收缩
+    Keep,
+    /// 用内存池，每次检测后把 CPU 池收缩掉
+    Shrink,
+    /// 检测会话不用内存池，并关掉 memory pattern
+    Off,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +69,8 @@ pub struct Options {
     pub arena: bool,
     /// 是否按输入尺寸缓存内存规划（输入尺寸经常变时会越攒越多）
     pub mem_pattern: bool,
+    /// 检测会话的 CPU 内存池。在 `Engine::new` 时生效
+    pub det_arena: DetArena,
 }
 
 impl Default for Options {
@@ -74,6 +88,7 @@ impl Default for Options {
             score_thresh: 0.5,
             arena: true,
             mem_pattern: false,
+            det_arena: DetArena::Shrink,
         }
     }
 }
@@ -105,6 +120,8 @@ pub struct Engine {
     dict: Vec<String>,
     det_load_ms: f64,
     rec_load_ms: f64,
+    /// 检测的 `session.run` 是否带内存池收缩
+    det_shrink: bool,
 }
 
 fn shared_env() -> Result<ort::environment::Environment> {
@@ -123,7 +140,18 @@ fn shared_env() -> Result<ort::environment::Environment> {
     }
 }
 
-fn session(env: &ort::environment::Environment, path: &Path, opts: &Options) -> Result<Session> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionRole {
+    Det,
+    Rec,
+}
+
+fn session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    opts: &Options,
+    role: SessionRole,
+) -> Result<Session> {
     let mut builder = lift(Session::builder(env))?;
     builder = lift(builder.with_intra_threads(opts.threads))?;
     builder = lift(builder.with_inter_threads(1))?;
@@ -132,16 +160,21 @@ fn session(env: &ort::environment::Environment, path: &Path, opts: &Options) -> 
         builder = lift(builder.with_intra_op_spinning(false))?;
         builder = lift(builder.with_inter_op_spinning(false))?;
     }
-    if !opts.mem_pattern {
+    // 检测可以单独关掉内存池；识别沿用 arena / mem_pattern
+    let det_off = role == SessionRole::Det && opts.det_arena == DetArena::Off;
+    let mem_pattern = opts.mem_pattern && !det_off;
+    let arena = opts.arena && !det_off;
+    if !mem_pattern {
         builder = lift(builder.with_memory_pattern(false))?;
     }
-    if !opts.arena && opts.backend == Backend::Cpu {
+    if !arena && opts.backend == Backend::Cpu {
         // 不用内存池：每次推理的中间结果用完就还给系统，常驻时内存不会停在最大那次的水平
         builder = lift(builder.with_memory_pattern(false))?;
         builder = lift(builder.with_execution_providers([
             ort::ep::CPU::default().with_arena_allocator(false).build(),
         ]))?;
     }
+    #[cfg(feature = "directml")]
     if opts.backend == Backend::DirectMl {
         builder = lift(builder.with_memory_pattern(false))?;
         builder = lift(builder.with_parallel_execution(false))?;
@@ -181,26 +214,53 @@ fn elapsed_ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-fn run_f32(
+/// 在 ORT 输出的切片上做后处理。`shrink_cpu_arena` 只给检测用，识别不要开。
+fn run_f32<R>(
     session: &mut Session,
     data: Vec<f32>,
     shape: [usize; 4],
-) -> Result<(Vec<i64>, Vec<f32>)> {
+    shrink_cpu_arena: bool,
+    use_output: impl FnOnce(&[i64], &[f32]) -> Result<R>,
+) -> Result<R> {
     let array = lift(Array4::from_shape_vec(shape, data))?;
     let input = lift(TensorRef::from_array_view(&array))?;
-    let outputs = lift(session.run(ort::inputs![input]))?;
-    let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
-    Ok((out_shape.iter().copied().collect(), slice.to_vec()))
+    if shrink_cpu_arena {
+        let mut run = lift(ort::session::RunOptions::new())?;
+        lift(run.set("memory.enable_memory_arena_shrinkage", "cpu:0"))?;
+        let outputs = lift(session.run_with_options(ort::inputs![input], &run))?;
+        let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
+        use_output(out_shape, slice)
+    } else {
+        let outputs = lift(session.run(ort::inputs![input]))?;
+        let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
+        use_output(out_shape, slice)
+    }
+}
+
+fn decode_rec(
+    session: &mut Session,
+    dict: &[String],
+    tensor: Vec<f32>,
+    n: usize,
+    width: u32,
+) -> Result<Vec<(String, f32)>> {
+    run_f32(
+        session,
+        tensor,
+        [n, 3, 48, width as usize],
+        false,
+        |shape, data| rec::decode_batch(data, shape, dict),
+    )
 }
 
 impl Engine {
     pub fn new(models_dir: &Path, opts: &Options) -> Result<Engine> {
         let env = shared_env()?;
         let t = Instant::now();
-        let det = session(&env, &models_dir.join("det.onnx"), opts)?;
+        let det = session(&env, &models_dir.join("det.onnx"), opts, SessionRole::Det)?;
         let det_load_ms = elapsed_ms(t);
         let t = Instant::now();
-        let rec = session(&env, &models_dir.join("rec.onnx"), opts)?;
+        let rec = session(&env, &models_dir.join("rec.onnx"), opts, SessionRole::Rec)?;
         let rec_load_ms = elapsed_ms(t);
         let dict = load_dict(&models_dir.join("dict.txt"))?;
         Ok(Engine {
@@ -210,6 +270,7 @@ impl Engine {
             dict,
             det_load_ms,
             rec_load_ms,
+            det_shrink: opts.det_arena == DetArena::Shrink,
         })
     }
 
@@ -220,38 +281,46 @@ impl Engine {
         let t = Instant::now();
         let prep = det::prepare(img, opts.det_max_side);
         let det_pre = elapsed_ms(t);
+        let height = prep.height;
+        let width = prep.width;
+        let valid_w = prep.valid_w;
+        let valid_h = prep.valid_h;
+        let scale = prep.scale;
+        let shrink = self.det_shrink;
+        let mut det_post = 0.0;
         let t = Instant::now();
-        let (shape, prob) = run_f32(
+        let boxes = run_f32(
             &mut self.det,
             prep.data,
-            [1, 3, prep.height as usize, prep.width as usize],
-        )?;
-        if shape.len() != 4
-            || shape[2] != i64::from(prep.height)
-            || shape[3] != i64::from(prep.width)
-        {
-            return Err(Error(format!(
-                "检测输出形状 {shape:?} 与输入 1x3x{}x{} 不符",
-                prep.height, prep.width
-            )));
-        }
-        let det_run = elapsed_ms(t);
-        let t = Instant::now();
-        let boxes = det::postprocess(
-            &prob,
-            prep.width as usize,
-            prep.valid_w as usize,
-            prep.valid_h as usize,
-            &det::PostParams {
-                scale: prep.scale,
-                img_w: img.width,
-                img_h: img.height,
-                bin_thresh: opts.bin_thresh,
-                box_thresh: opts.box_thresh,
-                unclip_ratio: opts.unclip_ratio,
+            [1, 3, height as usize, width as usize],
+            shrink,
+            |shape, prob| {
+                if shape.len() != 4 || shape[2] != i64::from(height) || shape[3] != i64::from(width)
+                {
+                    return Err(Error(format!(
+                        "检测输出形状 {shape:?} 与输入 1x3x{height}x{width} 不符"
+                    )));
+                }
+                let tp = Instant::now();
+                let boxes = det::postprocess(
+                    prob,
+                    width as usize,
+                    valid_w as usize,
+                    valid_h as usize,
+                    &det::PostParams {
+                        scale,
+                        img_w: img.width,
+                        img_h: img.height,
+                        bin_thresh: opts.bin_thresh,
+                        box_thresh: opts.box_thresh,
+                        unclip_ratio: opts.unclip_ratio,
+                    },
+                );
+                det_post = elapsed_ms(tp);
+                Ok(boxes)
             },
-        );
-        let det_post = elapsed_ms(t);
+        )?;
+        let det_run = elapsed_ms(t) - det_post;
         let rects = boxes.into_iter().map(|b| b.rect).collect();
         Ok((
             rects,
@@ -360,10 +429,8 @@ impl Engine {
             let (tensor, width) = rec::make_tensor(chunk, opts.rec_min_width);
             rec_pre += elapsed_ms(t);
             let t = Instant::now();
-            let (shape, mut data) =
-                run_f32(&mut self.rec, tensor, [chunk.len(), 3, 48, width as usize])?;
+            let decoded = decode_rec(&mut self.rec, &self.dict, tensor, chunk.len(), width)?;
             rec_run += elapsed_ms(t);
-            let decoded = rec::decode_batch(&mut data, &shape, &self.dict)?;
             if decoded.len() != chunk.len() {
                 return Err(Error(format!(
                     "识别输出条数 {} 与输入 {} 不符",

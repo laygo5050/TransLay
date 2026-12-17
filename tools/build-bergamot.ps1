@@ -12,17 +12,25 @@ Build choices (see research\RESEARCH.md, section 4):
   - MSVC + Ninja from Visual Studio Build Tools (found with vswhere).
   - CPU sgemm via ruy (no MKL / OpenBLAS); int8 GEMM via intgemm. /arch:AVX2, static CRT (/MT).
   - Our DLL target is injected into the upstream CMake project with
-    CMAKE_PROJECT_bergamot_translator_INCLUDE (crates\mt\cpp\inject.cmake), so upstream files stay untouched.
+    CMAKE_PROJECT_bergamot_translator_INCLUDE (crates\mt\cpp\inject.cmake).
+  - After checkout, one upstream file is patched: marian tensor_allocator.h,
+    the non-WASM GROW step (-GrowMB, in megabytes). Reapplied every run so a
+    fresh checkout stays patched. No other upstream file is modified.
   - _CL_=/WX- : upstream builds marian with /W4 /WX, and ruy headers trip MSVC warnings.
 
 Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-bergamot.ps1
   ... -Reconfigure     # rerun CMake configure even if the build tree exists
+  ... -GrowMB 1        # workspace growth step in MB (non-WASM). Default 1 is the measured choice.
 #>
-param([switch]$Reconfigure)
+param(
+    [switch]$Reconfigure,
+    [int]$GrowMB = 1
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($GrowMB -lt 1) { throw "GrowMB must be an integer >= 1 (got $GrowMB)" }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Commit = '69c16b73f5e907466799d79e14b8df2241479c41'   # mozilla/translations main, 2026-11-18
@@ -51,6 +59,84 @@ function Invoke-Native {
     param([string]$Exe, [string[]]$Arguments)
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE" }
+}
+
+# marian reserves workspace in GROW-sized steps. The native default is 128MB,
+# which commits far more than the working set uses. WASM already uses 1MB.
+function Update-TensorAllocatorGrow {
+    param([int]$StepMB)
+    if ($StepMB -lt 1) { throw "GrowMB must be an integer >= 1 (got $StepMB)" }
+    $header = Join-Path $inference 'marian-fork\src\tensors\tensor_allocator.h'
+    if (-not (Test-Path $header)) { throw "tensor_allocator.h not found: $header" }
+    $text = [IO.File]::ReadAllText($header)
+
+    $wasmRe = [regex]::new('(?m)^[ \t]*const size_t GROW = MBYTE;\r?$')
+    $wasmCount = $wasmRe.Matches($text).Count
+    if ($wasmCount -ne 1) {
+        throw "expected exactly one WASM GROW line in tensor_allocator.h, found $wasmCount"
+    }
+
+    $growRe = [regex]::new('(?m)^([ \t]*)const size_t GROW = (?:CHUNK|\d+) \* MBYTE;(?: // TransLay patch)?[ \t]*\r?$')
+    $growMatches = $growRe.Matches($text)
+    if ($growMatches.Count -ne 1) {
+        throw "expected exactly one non-WASM GROW line in tensor_allocator.h, found $($growMatches.Count)"
+    }
+    $grow = $growMatches[0]
+    $cr = ''
+    if ($grow.Value.EndsWith("`r")) { $cr = "`r" }
+    $newGrow = $grow.Groups[1].Value + "const size_t GROW = $StepMB * MBYTE; // TransLay patch" + $cr
+    $text2 = $text.Remove($grow.Index, $grow.Length).Insert($grow.Index, $newGrow)
+
+    $logRe = [regex]::new('mult \* (?:CHUNK|\d+|\(GROW / MBYTE\))')
+    $logMatches = $logRe.Matches($text2)
+    if ($logMatches.Count -ne 1) {
+        throw "expected exactly one reserve() MB factor in tensor_allocator.h, found $($logMatches.Count)"
+    }
+    $newLog = 'mult * (GROW / MBYTE)'
+    $text3 = $text2.Remove($logMatches[0].Index, $logMatches[0].Length).Insert($logMatches[0].Index, $newLog)
+
+    $wantGrow = [regex]::new("(?m)^[ \t]*const size_t GROW = $StepMB \* MBYTE; // TransLay patch\r?$")
+    if ($wantGrow.Matches($text3).Count -ne 1) {
+        throw "GROW line was not updated to $StepMB MB"
+    }
+    if ($wasmRe.Matches($text3).Count -ne 1) {
+        throw "WASM GROW line changed; refusing to write tensor_allocator.h"
+    }
+    $logAfter = $logRe.Matches($text3)
+    if ($logAfter.Count -ne 1 -or $logAfter[0].Value -ne $newLog) {
+        throw "reserve() log factor was not updated to GROW / MBYTE"
+    }
+
+    if ($text3 -eq $text) {
+        Write-Output "tensor_allocator.h already has GROW = $StepMB MB"
+        $script:GrowHeaderChanged = $false
+        return
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [IO.File]::WriteAllText($header, $text3, $utf8)
+    $script:GrowHeaderChanged = $true
+    Write-Output "patched tensor_allocator.h GROW = $StepMB MB"
+}
+
+# Header deps are not in the ninja log: rules.ninja recorded a localized
+# showIncludes prefix, while this script sets VSLANG=1033 (English). Ninja then
+# stores zero deps and will not rebuild after this header changes. Drop the
+# objects that inline GROW so the patched value is actually compiled.
+function Remove-StaleGrowObjects {
+    $roots = @(
+        (Join-Path $bergamotBuild 'marian-fork\src\CMakeFiles\marian.dir'),
+        (Join-Path $bergamotBuild 'src\translator\CMakeFiles\bergamot-translator-source.dir'),
+        (Join-Path $bergamotBuild 'CMakeFiles\translay_bergamot.dir')
+    )
+    $n = 0
+    foreach ($root in $roots) {
+        if (-not (Test-Path $root)) { continue }
+        Get-ChildItem $root -Recurse -Filter *.obj | ForEach-Object {
+            Remove-Item $_.FullName -Force
+            $n++
+        }
+    }
+    Write-Output "removed $n object files so ninja recompiles the patched allocator"
 }
 
 # --- Visual Studio environment (cl, link, cmake, ninja) ---
@@ -95,6 +181,9 @@ $ruy = Join-Path $inference 'marian-fork\src\3rd_party\ruy'
 Invoke-Native git @('-C', $ruy, 'config', 'submodule.active', 'third_party/cpuinfo')
 Invoke-Native git @('-C', $ruy, 'submodule', 'update', '--init', '--depth', '50', 'third_party/cpuinfo')
 
+$script:GrowHeaderChanged = $false
+Update-TensorAllocatorGrow -StepMB $GrowMB
+
 if (-not (Test-Path (Join-Path $pcreSrc 'CMakeLists.txt'))) {
     $tgz = Join-Path $deps "pcre2-$PcreVersion.tar.gz"
     Write-Output "downloading pcre2-$PcreVersion"
@@ -126,6 +215,7 @@ if ($Reconfigure -or -not (Test-Path (Join-Path $bergamotBuild 'build.ninja'))) 
         '-DCMAKE_C_FLAGS_RELEASE=/MT /O2 /DNDEBUG', '-DCPUINFO_RUNTIME_TYPE=static',
         "-DCMAKE_PROJECT_bergamot_translator_INCLUDE=$inject")
 }
+if ($script:GrowHeaderChanged) { Remove-StaleGrowObjects }
 Invoke-Native ninja @('-C', $bergamotBuild, 'translay_bergamot')
 
 foreach ($f in @('translay_bergamot.dll', 'translay_bergamot.pdb')) {

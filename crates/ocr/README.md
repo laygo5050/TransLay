@@ -22,7 +22,7 @@ node crates/ocr/scripts/dict.mjs <解压出的 rec 目录>/inference.yml models/
 
 `ort` 2.0.0-rc.15 在构建时从 `cdn.pyke.io` 下载预编译的 ONNX Runtime 1.31 静态库（带 DirectML，按 SHA-256 校验），缓存在 `%LOCALAPPDATA%\ort.pyke.io`。链进去之后 exe 增加约 22MB，而且会：
 
-- 直接导入 `DirectML.dll`。Windows 10 1903 起系统自带（本机 System32 里是 1.15.6）；构建时还会往 `target/` 里复制一份 1.15.4（17.7MB）。
+- 直接导入 `DirectML.dll` 和 `d3d12.dll`。Windows 10 1903 起系统自带（本机 System32 里是 1.15.6）；构建时还会往 `target/` 里复制一份 1.15.4（17.7MB）。这个 crate 的 `directml` feature 默认关，但 ort-sys 对 Windows 预编译库无条件链接 DirectML，所以导入去不掉；`crates/translay/build.rs` 把这两个 DLL 改成延迟加载，只用 CPU 时进程里不会出现它们。
 - 依赖 VC++ 运行库的 `MSVCP140.dll`、`VCRUNTIME140_1.dll`。发布时要和 exe 放在一起，或者要求用户装 VC++ 运行库。
 
 ## 测试图
