@@ -28,26 +28,33 @@
 
 | 文件 | 作用 |
 |---|---|
-| `main.rs` | 入口，启动失败时弹窗报错 |
-| `app.rs` | 主窗口、消息循环、程序状态，显示设置变化时重建遮罩 |
+| `main.rs` | 入口，启动失败时弹窗报错，`TRANSLAY_LOG` 日志重定向 |
+| `app.rs` | 主窗口、消息循环、程序状态，协调热键、托盘、工作线程、贴图和显示设置重建 |
 | `hotkey.rs` | Win+Shift+A：先试 `RegisterHotKey`，失败了再改用低级键盘钩子。吞掉 A，补发 VK 0xE8，防止弹出开始菜单 |
 | `capture.rs` | 每块显示器一个 DXGI 桌面复制，同一块显卡上的显示器共用一个 D3D11 设备；抓帧到 GPU 纹理，按选区读回 CPU（`Image`，BGRA），屏幕转了方向时转回来 |
-| `overlay.rs` | 每块显示器一个遮罩窗口和 FLIP_DISCARD 交换链，着色器，框选交互（选区可以跨显示器） |
-| `clipboard.rs` | 把 `Image` 放上剪贴板 |
-| `tray.rs` | 托盘图标和菜单 |
+| `overlay.rs` | 每块显示器一个遮罩窗口和 FLIP_DISCARD 交换链，着色器，框选交互（支持跨屏）、快捷键和中文输入法定位 |
+| `board.rs` | 选区画布：显示原图或译文图，以及矩形、椭圆、箭头、画笔、马赛克、文字标注与实时预览 |
+| `annot.rs` | 标注数据结构、几何命中、马赛克采样和 Direct2D 绘图 |
+| `toolbar.rs` | Direct2D 分层浮动按钮栏与属性条（阴影区域点击穿透） |
+| `pin.rs` | `TransLay.Pin` 置顶贴图窗口：左键拖动、光标锚点滚轮缩放、双击/Esc 关闭、右键菜单 |
+| `worker.rs` | 后台识别与翻译线程：按需加载与空闲 5 分钟释放、可抢占拖选区提前计算、触发可选在线翻译升级 |
+| `layout.rs` / `para.rs` / `paint.rs` / `gfx.rs` | 段落合并与配色分析、简中判断、Direct2D 原位擦除与重绘译文 |
+| `google.rs` | 可选的 Google 在线翻译增强（WinHTTP 单请求，失败或限流时保留本地译文） |
+| `clipboard.rs` | 把 `Image`（CF_DIB）或译文文字放上剪贴板 |
+| `tray.rs` | 托盘图标和菜单（截图、在线增强开关、关闭全部贴图、退出） |
 
-## 文字识别（`crates/ocr`，还没接进主程序）
+## 文字识别（`crates/ocr`）
 
-独立的库，输入 BGRA 图片（和 `capture.rs` 读回的格式一样），输出按阅读顺序排好的行（文字、置信度、矩形）。
+独立的库，输入 BGRA 图片（和 `capture.rs` 读回的格式一样），提供 `detect`、`recognize_rects` 和完整 `recognize` 三个接口，输出按阅读顺序排好的行（文字、置信度、矩形）。
 
 - `det.rs`：检测。按最长边限制缩小（面积平均），右下补边到 32 的倍数，跑检测模型，二值化后求 8 连通块，取外接矩形，按 PaddleOCR 的公式外扩，再排成阅读顺序。
 - `rec.rs`：识别。从原图裁出每行，缩放到高 48，跑识别模型，CTC 解码。
 - `eval.rs`：字符错误率，测试和测速共用。
 - 模型放在 `models/ppocrv5/`，不进仓库，来源见 `crates/ocr/README.md`。
 
-默认参数（8 线程、每批 1 行、关掉 memory pattern）是实测选出来的。速度、准确率和接进主程序时的做法（按 DPI 定检测缩放、拖选区时提前检测和识别、空闲后卸载引擎）见 `research/RESEARCH.md` 第 3 节。
+默认参数（8 线程、每批 1 行、关掉 memory pattern）是实测选出来的。主程序按 DPI 决定检测缩放，并在弹出遮罩后异步对鼠标所在屏幕做整屏检测、拖选区时提前识别完整落入的行。速度与准确率见 `research/RESEARCH.md` 第 3 节。
 
-## 机器翻译（`crates/mt`，还没接进主程序）
+## 机器翻译（`crates/mt`）
 
 英译中，用 Firefox 的 Bergamot 引擎（C++）。分两层：
 

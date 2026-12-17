@@ -650,6 +650,7 @@ dependencies = [
  "mt",
  "ocr",
  "png",
+ "serde_json",
  "windows",
  "windows-numerics",
 ]

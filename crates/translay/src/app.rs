@@ -28,7 +28,7 @@ use crate::hotkey::Hotkey;
 use crate::overlay::{Overlay, TranslateRequest};
 use crate::pin::{PinAction, PinManager};
 use crate::toolbar::ToolbarCmd;
-use crate::tray::{ID_CAPTURE, ID_CLOSE_PINS, ID_EXIT, Tray, TrayEvent};
+use crate::tray::{ID_CAPTURE, ID_CLOSE_PINS, ID_EXIT, ID_ONLINE_MT, Tray, TrayEvent};
 use crate::worker::{Job, Worker};
 
 /// 低级键盘钩子线程发给主窗口的"热键按下"消息。
@@ -65,6 +65,7 @@ pub struct App {
     pins: PinManager,
     precompute_session: u64,
     precompute_active: bool,
+    online_mt: bool,
     worker: Worker,
 }
 
@@ -123,6 +124,7 @@ pub fn run() -> Result<()> {
                 pins,
                 precompute_session: 0,
                 precompute_active: false,
+                online_mt: true,
                 worker,
             })
         });
@@ -301,6 +303,7 @@ impl App {
             rect: req.rect,
             image: req.image,
             dpi: req.dpi,
+            online_mt: self.online_mt,
         });
     }
 
@@ -341,12 +344,14 @@ impl App {
         for outcome in self.worker.take_results() {
             let id = outcome.id;
             let shown = outcome.image.is_some();
+            let is_upgrade = outcome.is_upgrade;
             let handled = self
                 .overlay
                 .as_mut()
                 .is_some_and(|overlay| overlay.on_outcome(outcome));
             if handled
                 && shown
+                && !is_upgrade
                 && let Some((pending, t0)) = self.translate_at
                 && pending == id
             {
@@ -459,13 +464,13 @@ impl App {
 
     /// 左键和「截图」走 on_hotkey。右键把主窗口和坐标交回去再弹菜单，
     /// 不然菜单命令进来时还拿着 App 的借用。
-    fn on_tray(&mut self, wparam: WPARAM, lparam: LPARAM) -> Option<(HWND, i32, i32, usize)> {
+    fn on_tray(&mut self, wparam: WPARAM, lparam: LPARAM) -> Option<(HWND, i32, i32, usize, bool)> {
         match self.tray.as_ref()?.on_message(wparam, lparam)? {
             TrayEvent::Capture => {
                 self.on_hotkey();
                 None
             }
-            TrayEvent::Menu(x, y) => Some((self.main, x, y, self.pins.count())),
+            TrayEvent::Menu(x, y) => Some((self.main, x, y, self.pins.count(), self.online_mt)),
         }
     }
 
@@ -473,6 +478,11 @@ impl App {
         match wparam.0 as u16 as u32 {
             ID_CAPTURE => {
                 self.on_hotkey();
+                true
+            }
+            ID_ONLINE_MT => {
+                self.online_mt = !self.online_mt;
+                eprintln!("[app] online_mt={}", self.online_mt);
                 true
             }
             ID_CLOSE_PINS => {
@@ -557,8 +567,8 @@ unsafe extern "system" fn main_proc(
     }
     if msg == WM_APP_TRAY {
         let menu_at = with_app(|app| app.on_tray(wparam, lparam)).flatten();
-        if let Some((owner, x, y, pin_count)) = menu_at {
-            Tray::popup_menu(owner, x, y, pin_count);
+        if let Some((owner, x, y, pin_count, online_mt)) = menu_at {
+            Tray::popup_menu(owner, x, y, pin_count, online_mt);
         }
         return LRESULT(0);
     }

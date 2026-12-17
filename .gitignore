@@ -5,6 +5,7 @@
 # 编译产物
 out/
 target/
+dist/
 node_modules/
 *.obj
 *.exe

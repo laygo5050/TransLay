@@ -9,6 +9,7 @@ mod board;
 mod capture;
 mod clipboard;
 mod gfx;
+mod google;
 mod hotkey;
 mod layout;
 mod overlay;

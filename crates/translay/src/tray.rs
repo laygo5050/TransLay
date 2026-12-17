@@ -10,6 +10,7 @@ use crate::app::WM_APP_TRAY;
 pub const ID_CAPTURE: u32 = 1;
 pub const ID_EXIT: u32 = 2;
 pub const ID_CLOSE_PINS: u32 = 3;
+pub const ID_ONLINE_MT: u32 = 4;
 
 const TIP: &str = "TransLay - Win+Shift+A 截图";
 const TRAY_ID: u32 = 1;
@@ -83,7 +84,7 @@ impl Tray {
     }
 
     /// 在鼠标位置弹出菜单。不要在拿着 App 借用的时候调用。
-    pub fn popup_menu(hwnd: HWND, x: i32, y: i32, pin_count: usize) {
+    pub fn popup_menu(hwnd: HWND, x: i32, y: i32, pin_count: usize, online_mt: bool) {
         unsafe {
             let menu = match CreatePopupMenu() {
                 Ok(menu) => menu,
@@ -97,6 +98,13 @@ impl Tray {
                 MF_STRING,
                 ID_CAPTURE as usize,
                 w!("截图\tWin+Shift+A"),
+            );
+            let online_flags = MF_STRING | if online_mt { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                menu,
+                online_flags,
+                ID_ONLINE_MT as usize,
+                w!("在线增强翻译（Google）"),
             );
             if pin_count > 0 {
                 let label = HSTRING::from(format!("关闭全部贴图 ({pin_count})"));

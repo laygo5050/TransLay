@@ -24,6 +24,7 @@ pub struct Job {
     pub rect: RECT,
     pub image: Image,
     pub dpi: u32,
+    pub online_mt: bool,
 }
 
 pub struct Paragraph {
@@ -39,6 +40,8 @@ pub struct Outcome {
     pub image: Option<Image>,
     /// 给用户看的问题说明，例如"本地翻译不可用：……"，没有问题时为 None
     pub notice: Option<String>,
+    /// true 表示这是异步 Google 在线翻译升级结果，用来静默替换本地译文。
+    pub is_upgrade: bool,
 }
 
 enum Cmd {
@@ -238,7 +241,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
                     precompute = None;
                 }
                 Cmd::Submit(job) => {
-                    let mut outcome = engines.process_job(&job, precompute.as_mut());
+                    let (mut outcome, upgrade) = engines.process_job(&job, precompute.as_mut());
                     outcome.id = job.id;
                     if tx.send(outcome).is_err() {
                         break;
@@ -246,6 +249,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
                     let hwnd = HWND(notify as *mut core::ffi::c_void);
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+                    }
+                    if let Some(up) = upgrade {
+                        spawn_google_upgrade(up, tx.clone(), notify);
                     }
                 }
             }
@@ -275,6 +281,76 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
         };
         pending.push_back(cmd);
     }
+}
+
+struct UpgradeInput {
+    id: u64,
+    image: Image,
+    blocks: Vec<Block>,
+    paragraphs: Vec<Paragraph>,
+    todo: Vec<usize>,
+}
+
+fn spawn_google_upgrade(up: UpgradeInput, tx: Sender<Outcome>, notify: isize) {
+    let _ = std::thread::Builder::new()
+        .name("translay-google".into())
+        .spawn(move || {
+            let t = Instant::now();
+            let texts: Vec<String> = up
+                .todo
+                .iter()
+                .map(|&i| up.paragraphs[i].source.clone())
+                .collect();
+            let outs = match crate::google::translate_batch(&texts) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[google] upgrade skipped: {e}");
+                    return;
+                }
+            };
+            let mut paragraphs = up.paragraphs;
+            for (i, text) in up.todo.iter().copied().zip(outs) {
+                let text = mt::fix_zh_punct(&text);
+                paragraphs[i].target = if text.trim() != paragraphs[i].source.trim() {
+                    Some(text)
+                } else {
+                    None
+                };
+            }
+            if paragraphs.iter().all(|p| p.target.is_none()) {
+                return;
+            }
+            let gfx = match Gfx::new() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[google] gfx init failed: {e}");
+                    return;
+                }
+            };
+            let targets: Vec<Option<String>> =
+                paragraphs.iter().map(|p| p.target.clone()).collect();
+            let img = match paint::compose(&gfx, &up.image, &up.blocks, &targets) {
+                Ok(img) => img,
+                Err(e) => {
+                    eprintln!("[google] paint failed: {e}");
+                    return;
+                }
+            };
+            eprintln!("[google] upgrade applied in {:.0}ms", elapsed_ms(t));
+            let outcome = Outcome {
+                id: up.id,
+                paragraphs,
+                image: Some(img),
+                notice: None,
+                is_upgrade: true,
+            };
+            if tx.send(outcome).is_ok() {
+                let hwnd = HWND(notify as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
 }
 
 /// 识别和翻译引擎，以及最后使用时间。测试直接调用 `process`，不经过线程。
@@ -352,15 +428,20 @@ impl Engines {
                 data: image.data.clone(),
             },
             dpi,
+            online_mt: false,
         };
-        self.process_job(&job, None)
+        self.process_job(&job, None).0
     }
 
-    fn process_job(&mut self, job: &Job, precompute: Option<&mut Precompute>) -> Outcome {
+    fn process_job(
+        &mut self,
+        job: &Job,
+        precompute: Option<&mut Precompute>,
+    ) -> (Outcome, Option<UpgradeInput>) {
         self.ensure();
-        let outcome = self.recognize(&job.image, job.rect, job.dpi, precompute);
+        let res = self.recognize(job, precompute);
         self.touch();
-        outcome
+        res
     }
 
     /// 每次最多只推进一小步（整屏检测，或识别一个完整落入选区的行），以便随时被新命令抢占。
@@ -445,11 +526,12 @@ impl Engines {
 
     fn recognize(
         &mut self,
-        image: &Image,
-        rect: RECT,
-        dpi: u32,
+        job: &Job,
         precompute: Option<&mut Precompute>,
-    ) -> Outcome {
+    ) -> (Outcome, Option<UpgradeInput>) {
+        let image = &job.image;
+        let rect = job.rect;
+        let dpi = job.dpi;
         let (w, h) = (image.width, image.height);
         let side = det_max_side(w, h, dpi);
         let Some(engine) = self.ocr.as_mut() else {
@@ -458,12 +540,16 @@ impl Engines {
                 .clone()
                 .unwrap_or_else(|| "未知错误".to_string());
             eprintln!("[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr unavailable: {err}");
-            return Outcome {
-                id: 0,
-                paragraphs: Vec::new(),
-                image: None,
-                notice: Some(format!("文字识别不可用：{err}")),
-            };
+            return (
+                Outcome {
+                    id: 0,
+                    paragraphs: Vec::new(),
+                    image: None,
+                    notice: Some(format!("文字识别不可用：{err}")),
+                    is_upgrade: false,
+                },
+                None,
+            );
         };
 
         let view = ocr::Image {
@@ -494,12 +580,16 @@ impl Engines {
                 eprintln!(
                     "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr failed in {ocr_ms:.0}ms: {e}"
                 );
-                return Outcome {
-                    id: 0,
-                    paragraphs: Vec::new(),
-                    image: None,
-                    notice: Some(format!("文字识别不可用：{e}")),
-                };
+                return (
+                    Outcome {
+                        id: 0,
+                        paragraphs: Vec::new(),
+                        image: None,
+                        notice: Some(format!("文字识别不可用：{e}")),
+                        is_upgrade: false,
+                    },
+                    None,
+                );
             }
         };
 
@@ -518,12 +608,16 @@ impl Engines {
             eprintln!(
                 "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr {ocr_ms:.0}ms {nlines} lines, 0 paras, mt -"
             );
-            return Outcome {
-                id: 0,
-                paragraphs: Vec::new(),
-                image: None,
-                notice: Some("没有识别到文字".into()),
-            };
+            return (
+                Outcome {
+                    id: 0,
+                    paragraphs: Vec::new(),
+                    image: None,
+                    notice: Some("没有识别到文字".into()),
+                    is_upgrade: false,
+                },
+                None,
+            );
         }
 
         let mut paragraphs: Vec<Paragraph> = blocks
@@ -542,9 +636,9 @@ impl Engines {
 
         let (mt_note, mut notice) = self.translate_into(&mut paragraphs, &todo);
         let t = Instant::now();
-        let image = self.paint(image, &blocks, &paragraphs);
+        let painted = self.paint(image, &blocks, &paragraphs);
         let paint_ms = elapsed_ms(t);
-        if notice.is_none() && image.is_none() {
+        if notice.is_none() && painted.is_none() {
             notice = Some(if paragraphs.iter().any(|p| p.target.is_some()) {
                 "译文排版失败".into()
             } else {
@@ -555,12 +649,37 @@ impl Engines {
             "[worker] {w}x{h} dpi {dpi} det_max_side {side} ocr {ocr_ms:.0}ms {nlines} lines, {} paras (layout {layout_ms:.1}ms), mt {mt_note}, paint {paint_ms:.1}ms",
             paragraphs.len()
         );
-        Outcome {
-            id: 0,
-            paragraphs,
-            image,
-            notice,
-        }
+        let upgrade = if job.online_mt && !todo.is_empty() && painted.is_some() {
+            Some(UpgradeInput {
+                id: job.id,
+                image: Image {
+                    width: image.width,
+                    height: image.height,
+                    data: image.data.clone(),
+                },
+                blocks,
+                paragraphs: paragraphs
+                    .iter()
+                    .map(|p| Paragraph {
+                        source: p.source.clone(),
+                        target: p.target.clone(),
+                    })
+                    .collect(),
+                todo,
+            })
+        } else {
+            None
+        };
+        (
+            Outcome {
+                id: 0,
+                paragraphs,
+                image: painted,
+                notice,
+                is_upgrade: false,
+            },
+            upgrade,
+        )
     }
 
     /// 把译文画回原图。没有译文时不画。
@@ -670,7 +789,14 @@ fn models_dir() -> PathBuf {
 }
 
 fn load_mt() -> Result<(Arc<mt::Library>, mt::Translator), String> {
-    let lib = mt::Library::load(None).map_err(|e| e.to_string())?;
+    let lib = mt::Library::load(None).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("AVX2") {
+            "需要 AVX2 处理器（当前 CPU 不支持本地翻译）".to_string()
+        } else {
+            msg
+        }
+    })?;
     let config = models_dir()
         .join("bergamot")
         .join("enzh")
@@ -755,6 +881,8 @@ fn det_max_side(w: u32, h: u32, dpi: u32) -> u32 {
 mod tests {
     use super::*;
 
+    static ENGINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn det_max_side_follows_dpi() {
         assert_eq!(det_max_side(1920, 1080, 96), 1920);
@@ -770,6 +898,7 @@ mod tests {
             eprintln!("跳过");
             return;
         }
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut engines = Engines::new();
         let en = run_case(&mut engines, "en-article");
         let zh = run_case(&mut engines, "zh-article");
@@ -859,6 +988,7 @@ mod tests {
             eprintln!("跳过");
             return;
         }
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::path::PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../ocr/testdata/images/en-article.png"
@@ -900,8 +1030,9 @@ mod tests {
             rect: screen_rect,
             image: full,
             dpi,
+            online_mt: false,
         };
-        let via_pc = engines.process_job(&job, Some(&mut pc));
+        let (via_pc, _) = engines.process_job(&job, Some(&mut pc));
         assert_eq!(via_pc.paragraphs.len(), direct.paragraphs.len());
         for (a, b) in via_pc.paragraphs.iter().zip(direct.paragraphs.iter()) {
             assert_eq!(a.source, b.source);
@@ -919,6 +1050,7 @@ mod tests {
             eprintln!("跳过");
             return;
         }
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut engines = Engines::new();
         engines.ensure();
         let mut cases: Vec<(String, Image, u32)> = Vec::new();

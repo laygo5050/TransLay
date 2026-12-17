@@ -144,6 +144,7 @@ pub struct Overlay {
     /// 拖动或定下选区时通知后台提前识别完整落入其中的行。
     precompute_hint: Option<RECT>,
     last_hint_at: Option<Instant>,
+    active_translate_id: u64,
 }
 
 /// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
@@ -232,6 +233,7 @@ impl Overlay {
             active_screen: 0,
             precompute_hint: None,
             last_hint_at: None,
+            active_translate_id: 0,
         })
     }
 
@@ -348,6 +350,7 @@ impl Overlay {
         self.pending_surrogate = None;
         self.precompute_hint = None;
         self.last_hint_at = None;
+        self.active_translate_id = 0;
         if !self.visible {
             self.sel = Sel::None;
             return;
@@ -699,6 +702,7 @@ impl Overlay {
     pub fn set_pending(&mut self, id: u64) {
         if matches!(self.phase, Phase::Busy(_)) {
             self.phase = Phase::Busy(id);
+            self.active_translate_id = id;
         }
     }
 
@@ -706,6 +710,23 @@ impl Overlay {
     pub fn on_outcome(&mut self, outcome: Outcome) -> bool {
         if !self.visible {
             return false;
+        }
+        if outcome.is_upgrade {
+            if self.active_translate_id == 0 || outcome.id != self.active_translate_id {
+                return false;
+            }
+            let Phase::Done { original } = self.phase else {
+                return false;
+            };
+            let Some(image) = outcome.image else {
+                return false;
+            };
+            let text = joined_text(&outcome.paragraphs);
+            if !original {
+                self.board.set_base(dup_image(&image));
+            }
+            self.translated = Some((image, text));
+            return true;
         }
         let Phase::Busy(id) = self.phase else {
             return false;
@@ -885,6 +906,7 @@ impl Overlay {
         self.phase = Phase::Idle;
         self.original = None;
         self.translated = None;
+        self.active_translate_id = 0;
         self.pending_surrogate = None;
         self.board.hide();
     }
