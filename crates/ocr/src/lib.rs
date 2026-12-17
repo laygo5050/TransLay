@@ -103,6 +103,8 @@ pub struct Line {
     pub text: String,
     pub score: f32,
     pub rect: [i32; 4],
+    /// 框的左右收窄过：检测框里还框着图标（被去掉了，或读成了空格），框高可能是图标撑出来的
+    pub trimmed: bool,
 }
 
 /// 各阶段耗时，毫秒
@@ -306,11 +308,20 @@ fn segment_rect(sample: &Sample, seg: &rec::Segment, steps: usize, batch_width: 
     let scale = f64::from(sample.width) / f64::from(lw);
     let x0 = f64::from(sample.rect[0]);
     let to_x = |step: f32| (x0 + f64::from(step) * px_per_step * scale).round() as i32;
+    // 只因为空格收的边界，要空出半个框高以上才收：图标读成空格时空出一个图标宽，
+    // 正常行首行尾框留的空白只有几个像素
+    let far = |px: i32| f64::from(px) >= 0.5 * f64::from(sample.rect[3] - sample.rect[1]);
     if let Some(step) = seg.left {
-        rect[0] = to_x(step).clamp(sample.rect[0], sample.rect[2] - 1);
+        let x = to_x(step).clamp(sample.rect[0], sample.rect[2] - 1);
+        if !seg.left_soft || far(x - sample.rect[0]) {
+            rect[0] = x;
+        }
     }
     if let Some(step) = seg.right {
-        rect[2] = to_x(step).clamp(rect[0] + 1, sample.rect[2]);
+        let x = to_x(step).clamp(rect[0] + 1, sample.rect[2]);
+        if !seg.right_soft || far(sample.rect[2] - x) {
+            rect[2] = x;
+        }
     }
     rect
 }
@@ -533,6 +544,7 @@ impl Engine {
                             text: seg.text,
                             score: seg.score,
                             rect,
+                            trimmed: rect != sample.rect,
                         },
                     ));
                 }

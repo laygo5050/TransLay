@@ -19,6 +19,7 @@ mod para;
 mod pin;
 mod toolbar;
 mod tray;
+mod vocab;
 mod worker;
 
 fn main() {

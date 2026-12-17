@@ -59,6 +59,8 @@ pub struct Part<'a> {
     pub text: &'a str,
     /// x0, y0, x1, y1，右、下不含。
     pub rect: [i32; 4],
+    /// 识别时去掉了框里的图标、左右收窄过（见 `ocr::Line::trimmed`），高度要按文字重新算
+    pub trimmed: bool,
 }
 
 /// 一段要整体翻译、整体排版的文字。
@@ -94,6 +96,14 @@ pub fn analyze(img: &Image, parts: &[Part<'_>]) -> Vec<Block> {
         return Vec::new();
     }
     let (w, h) = (img.width as i32, img.height as i32);
+    if std::env::var_os("TRANSLAY_LAYOUT_DEBUG").is_some() {
+        for p in parts {
+            eprintln!(
+                "[layout] part {:?} {:?} trimmed {}",
+                p.text, p.rect, p.trimmed
+            );
+        }
+    }
     let rows: Vec<Row> = parts
         .iter()
         .filter_map(|p| {
@@ -107,11 +117,13 @@ pub fn analyze(img: &Image, parts: &[Part<'_>]) -> Vec<Block> {
             if text.is_empty() || r.width() <= 0 || r.height() <= 0 {
                 return None;
             }
+            let bg = sample_background(img, r);
+            let r = if p.trimmed { snap_out(img, r, bg) } else { r };
             Some(Row {
                 text: text.to_string(),
                 rect: r,
-                bg: sample_background(img, r),
-                trimmed: false,
+                bg,
+                trimmed: p.trimmed,
             })
         })
         .collect();
@@ -154,9 +166,12 @@ pub fn analyze(img: &Image, parts: &[Part<'_>]) -> Vec<Block> {
     blocks
 }
 
-/// 去掉图标的行：只有被图标撑得比普通行更高时，才把高度收成普通行的典型高度，
-/// 上下以剩下文字的笔画为中心。高度本来就不比普通行高的（图标在旁边、框高正常），
-/// 保持原样。以前参考值不比本行矮时改走 `0.82 * 框高`，"Search" 会被缩到 17。
+/// 去掉图标的行：只有被图标撑得比参照更高时，才把高度收成参照高度，上下以剩下文字的笔画为中心。
+/// 参照先看同一排的其他框（同一排的标签字号一般一样，最矮的那个没被图标撑高，
+/// "📁 TransLay  💻 Local  ⑂ main" 里 Local 的框高 19、另外两个被图标撑到 25），
+/// 同一排没有别的框时看普通行（没去过图标的）的中位数。
+/// 高度本来就不比参照高的保持原样。以前参考值不比本行矮时改走 `0.82 * 框高`，"Search" 会被缩到 17；
+/// 现在只有既没有同排的框、也没有普通行时才这样缩。
 fn refit_trimmed(img: &Image, rows: &mut [Row]) {
     let mut normal: Vec<i32> = rows
         .iter()
@@ -165,15 +180,24 @@ fn refit_trimmed(img: &Image, rows: &mut [Row]) {
         .collect();
     normal.sort_unstable();
     let reference = normal.get(normal.len() / 2).copied();
-    for row in rows.iter_mut().filter(|r| r.trimmed) {
+    let rects: Vec<Rect> = rows.iter().map(|r| r.rect).collect();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if !row.trimmed {
+            continue;
+        }
         let r = row.rect;
         let Some((top, bottom)) = ink_span_y(img, r, row.bg) else {
             continue;
         };
-        let h = match reference {
-            Some(n) if n < r.height() => n,
-            Some(_) => r.height(),
-            None => (r.height() as f32 * 0.82).round() as i32,
+        let band = rects
+            .iter()
+            .enumerate()
+            .filter(|&(j, o)| j != i && same_band(&r, o))
+            .map(|(_, o)| o.height())
+            .min();
+        let h = match (band, reference) {
+            (Some(n), _) | (None, Some(n)) => n.min(r.height()),
+            (None, None) => (r.height() as f32 * 0.82).round() as i32,
         }
         .max(bottom - top + 2)
         .min(r.height());
@@ -182,6 +206,33 @@ fn refit_trimmed(img: &Image, rows: &mut [Row]) {
         row.rect.top = new_top;
         row.rect.bottom = (new_top + h).min(r.bottom);
     }
+}
+
+/// 两个框在同一排：竖直方向重叠超过矮的那个的一半，而且左右不重叠。
+fn same_band(a: &Rect, b: &Rect) -> bool {
+    let overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+    overlap * 2 > a.height().min(b.height()) && (a.right <= b.left || b.right <= a.left)
+}
+
+/// 识别时收窄过的框，左右边界是按时间步估的，可能切在笔画中间（边界两侧的列都有墨迹）：
+/// 往外挪到笔画外，免得擦原文时留下半个字母。落在空白里的不动。最多挪半个框高。
+fn snap_out(img: &Image, r: Rect, bg: Rgb) -> Rect {
+    let (w, h) = (img.width as i32, img.height as i32);
+    let ink = |x: i32| {
+        (0..w).contains(&x)
+            && (r.top.max(0)..r.bottom.min(h)).any(|y| dist(pixel(img, x, y), bg) >= 60)
+    };
+    let reach = (r.height() / 2).max(1);
+    let mut out = r;
+    let lo = (r.left - reach).max(0);
+    while out.left > lo && ink(out.left - 1) && ink(out.left) {
+        out.left -= 1;
+    }
+    let hi = (r.right + reach).min(w);
+    while out.right < hi && ink(out.right - 1) && ink(out.right) {
+        out.right += 1;
+    }
+    out
 }
 
 /// 和 own 相差 18% 以内的行高取中位数。
@@ -856,6 +907,7 @@ mod tests {
         Part {
             text,
             rect: [l, t, r, b],
+            trimmed: false,
         }
     }
 

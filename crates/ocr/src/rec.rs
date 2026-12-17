@@ -201,6 +201,10 @@ pub(crate) struct Segment {
     pub left: Option<f32>,
     /// 这一段到哪个时间步结束；None 表示到行尾
     pub right: Option<f32>,
+    /// 左（右）边界只是因为前（后）面有空格：可能是读成空格的图标，也可能只是框留的空白，
+    /// 离框边够远才收（见 `segment_rect`）
+    pub left_soft: bool,
+    pub right_soft: bool,
 }
 
 /// 一行的解码结果。
@@ -488,6 +492,10 @@ impl<'a> CtcAcc<'a> {
         };
         let first = (a..b).find(|&i| !self.is_space(i));
         let last = (a..b).rev().find(|&i| !self.is_space(i));
+        // 前后没去掉东西、但有空格的（图标读成了空格，"  TransLay"），也算一个边界
+        let (left_soft, right_soft) = (before.is_none(), after.is_none());
+        let before = before.or_else(|| first.filter(|&f| f > 0).map(|f| f - 1));
+        let after = after.or_else(|| last.map(|l| l + 1).filter(|&l| l < self.pieces.len()));
         // 被去掉的字符和留下的第一个（最后一个）字符之间的中点
         let left = before
             .zip(first)
@@ -500,6 +508,8 @@ impl<'a> CtcAcc<'a> {
             score,
             left,
             right,
+            left_soft,
+            right_soft,
         }
     }
 }
@@ -603,7 +613,11 @@ mod tests {
         assert_eq!(d.steps, 6);
         let seg = &d.segments[0];
         assert!((seg.score - (0.8 + 0.6) / 2.0).abs() < 1e-5);
-        assert_eq!((seg.left, seg.right), (None, None));
+        // 末尾的空格也算框外：右边界收到 b（第 4 步）和空格（第 5 步）中间
+        assert_eq!(
+            (seg.left, seg.right),
+            (None, Some((4 + 1 + 5) as f32 / 2.0))
+        );
 
         // 空白把两个 a 隔开，两个都留
         let mut probs = Vec::new();

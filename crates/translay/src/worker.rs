@@ -15,6 +15,7 @@ use crate::app::{WM_APP_MODELS_RELEASED, WM_APP_RESULT};
 use crate::capture::Image;
 use crate::gfx::Gfx;
 use crate::layout::{self, Block, Part};
+use crate::vocab::Vocab;
 use crate::{paint, para};
 
 /// 一个引擎这么久没用就释放（OCR 和翻译各自计时）。OCR 约 135MB、翻译约 150MB 物理内存；
@@ -389,6 +390,8 @@ fn spawn_google_upgrade(up: UpgradeInput, tx: Sender<Outcome>, notify: isize) {
 struct Engines {
     ocr: Option<ocr::Engine>,
     mt: Option<(Arc<mt::Library>, mt::Translator)>,
+    /// 翻译模型认识的英文词，判断单独一个词是不是名字用。随翻译模型加载和释放，读不到时不判断。
+    vocab: Option<Vocab>,
     ocr_error: Option<String>,
     mt_error: Option<String>,
     /// 排译文图用。第一次用时建，不随空闲释放（很小）。
@@ -405,6 +408,7 @@ impl Engines {
         Self {
             ocr: None,
             mt: None,
+            vocab: None,
             ocr_error: None,
             mt_error: None,
             gfx: None,
@@ -455,9 +459,20 @@ impl Engines {
             let t = Instant::now();
             match load_mt() {
                 Ok(pair) => {
-                    eprintln!("[worker] mt loaded in {:.0}ms", elapsed_ms(t));
                     self.mt = Some(pair);
                     self.mt_error = None;
+                    let path = models_dir()
+                        .join("bergamot")
+                        .join("enzh")
+                        .join("srcvocab.enzh.spm");
+                    self.vocab = Vocab::load(&path)
+                        .inspect_err(|e| eprintln!("[worker] vocab: {e}"))
+                        .ok();
+                    let words = self.vocab.as_ref().map_or(0, Vocab::len);
+                    eprintln!(
+                        "[worker] mt loaded in {:.0}ms, vocab {words} words",
+                        elapsed_ms(t)
+                    );
                 }
                 Err(e) => {
                     eprintln!("[worker] mt load failed: {e}");
@@ -665,6 +680,7 @@ impl Engines {
             .map(|line| Part {
                 text: &line.text,
                 rect: line.rect,
+                trimmed: line.trimmed,
             })
             .collect();
         let t = Instant::now();
@@ -694,14 +710,14 @@ impl Engines {
                 target: None,
             })
             .collect();
-        let todo: Vec<usize> = paragraphs
+        let mut todo: Vec<usize> = paragraphs
             .iter()
             .enumerate()
             .filter(|(_, p)| !para::skip_translation(&p.source))
             .map(|(i, _)| i)
             .collect();
 
-        let (mt_note, mut notice) = self.translate_into(&mut paragraphs, &todo);
+        let (mt_note, mut notice) = self.translate_into(&mut paragraphs, &mut todo);
         let t = Instant::now();
         let painted = self.paint(image, &blocks, &paragraphs);
         let paint_ms = elapsed_ms(t);
@@ -780,16 +796,23 @@ impl Engines {
     }
 
     /// 需要翻译的段落一次送进去，翻译模型没加载就先加载。引擎不可用或出错时，所有 target 保持 None。
+    /// 翻译模型不认识的单个词（名字）从 `todo` 里拿掉，在线增强也不翻它。
     fn translate_into(
         &mut self,
         paragraphs: &mut [Paragraph],
-        todo: &[usize],
+        todo: &mut Vec<usize>,
     ) -> (String, Option<String>) {
         if todo.is_empty() {
             return ("-".into(), None);
         }
         self.ensure_mt();
         self.last_translate = Some(Instant::now());
+        if let Some(vocab) = &self.vocab {
+            todo.retain(|&i| !vocab.unknown_name(&paragraphs[i].source));
+            if todo.is_empty() {
+                return ("-".into(), None);
+            }
+        }
         let Some((_, translator)) = &self.mt else {
             let err = self
                 .mt_error
@@ -845,6 +868,7 @@ impl Engines {
         }
         if due(self.mt_used) {
             self.mt = None;
+            self.vocab = None;
             self.mt_used = None;
             eprintln!("[worker] idle release: mt");
         }
@@ -938,6 +962,7 @@ fn recognize_with_precompute(
                     text: line.text.clone(),
                     score: line.score,
                     rect: to_sel(line.rect, local_sel),
+                    trimmed: line.trimmed,
                 }));
             }
             BoxRel::Edge(rel_clip) => {
@@ -1126,6 +1151,7 @@ mod tests {
     /// 译文图效果预览，写到 .delegate/tmp/preview-*.png：
     /// cargo test --release render_preview -- --ignored --nocapture
     /// 另外的图用环境变量 TRANSLAY_PREVIEW 给，分号分隔，按 96 DPI 处理（TRANSLAY_PREVIEW_DPI 可改）。
+    /// 再给 TRANSLAY_PREVIEW_SEL=x0,y0,x1,y1 时，这些图当整屏：先整屏提前检测，再框选这块翻译，和真实流程一样。
     #[test]
     #[ignore]
     fn render_preview() {
@@ -1175,7 +1201,69 @@ mod tests {
                 ));
             }
         }
+        let sel: Option<[i32; 4]> = std::env::var("TRANSLAY_PREVIEW_SEL").ok().map(|v| {
+            let n: Vec<i32> = v.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            [n[0], n[1], n[2], n[3]]
+        });
         for (name, image, dpi) in cases {
+            if let Some(sel) =
+                sel.filter(|_| !matches!(name.as_str(), "en-article" | "ui-small" | "zh-article"))
+            {
+                let full_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: image.width as i32,
+                    bottom: image.height as i32,
+                };
+                let sel_rect = RECT {
+                    left: sel[0],
+                    top: sel[1],
+                    right: sel[2],
+                    bottom: sel[3],
+                };
+                let (sw, sh) = ((sel[2] - sel[0]) as u32, (sel[3] - sel[1]) as u32);
+                let mut crop = Vec::with_capacity((sw * sh * 4) as usize);
+                for y in sel[1]..sel[3] {
+                    let start = (y as usize * image.width as usize + sel[0] as usize) * 4;
+                    crop.extend_from_slice(&image.data[start..start + sw as usize * 4]);
+                }
+                let mut pc = Precompute::new(
+                    1,
+                    full_rect,
+                    dpi,
+                    Image {
+                        width: image.width,
+                        height: image.height,
+                        data: image.data.clone(),
+                    },
+                );
+                pc.hint = Some(sel_rect);
+                while engines.step_precompute(&mut pc) {}
+                let job = Job {
+                    id: 2,
+                    rect: sel_rect,
+                    image: Image {
+                        width: sw,
+                        height: sh,
+                        data: crop,
+                    },
+                    dpi,
+                    online_mt: false,
+                };
+                let (out, _) = engines.process_job(&job, Some(&mut pc));
+                for p in &out.paragraphs {
+                    eprintln!("  {:?} -> {:?}", p.source, p.target);
+                }
+                if let Some(img) = &out.image {
+                    crate::gfx::tests::save_png(
+                        &crate::gfx::tests::tmp_dir().join(format!("preview-{name}-sel.png")),
+                        img.width,
+                        img.height,
+                        &img.data,
+                    );
+                }
+                continue;
+            }
             if let Some(ocr) = engines.ocr.as_mut() {
                 let view = ocr::Image {
                     width: image.width,
