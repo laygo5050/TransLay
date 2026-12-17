@@ -155,7 +155,8 @@ struct Precompute {
     dpi: u32,
     image: Image,
     boxes: Option<Vec<[i32; 4]>>,
-    recognized: HashMap<usize, Option<ocr::Line>>,
+    /// 一个检测框可能识别出好几行（框里夹着图标时在图标处断开），也可能一行都没有
+    recognized: HashMap<usize, Vec<ocr::Line>>,
     hint: Option<RECT>,
 }
 
@@ -578,14 +579,14 @@ impl Engines {
             bgra: &pc.image.data,
         };
         let opts = ocr::Options::default();
-        let line = match engine.recognize_rects(&view, &[rect], &opts) {
-            Ok((mut lines, _)) => lines.pop(),
+        let lines = match engine.recognize_rects(&view, &[rect], &opts) {
+            Ok((lines, _)) => lines,
             Err(e) => {
                 eprintln!("[worker] precompute rec failed: {e}");
-                None
+                Vec::new()
             }
         };
-        pc.recognized.insert(idx, line);
+        pc.recognized.insert(idx, lines);
         self.touch_ocr();
         true
     }
@@ -922,35 +923,27 @@ fn recognize_with_precompute(
         match classify_box(b, local_sel) {
             // 识别结果的框可能比检测框窄（去掉了行首行尾的图标），用它自己的框，换算到选区坐标
             BoxRel::Contained(_) => {
-                if let Some(cached) = pc.recognized.get(&idx) {
-                    hit += 1;
-                    if let Some(line) = cached {
-                        lines.push(ocr::Line {
-                            text: line.text.clone(),
-                            score: line.score,
-                            rect: to_sel(line.rect, local_sel),
-                        });
+                let found = match pc.recognized.get(&idx) {
+                    Some(cached) => {
+                        hit += 1;
+                        cached
                     }
-                } else {
-                    miss += 1;
-                    let (mut out, _) = engine.recognize_rects(&pc_view, &[b], &rec_opts)?;
-                    let found = out.pop();
-                    if let Some(line) = &found {
-                        lines.push(ocr::Line {
-                            text: line.text.clone(),
-                            score: line.score,
-                            rect: to_sel(line.rect, local_sel),
-                        });
+                    None => {
+                        miss += 1;
+                        let (out, _) = engine.recognize_rects(&pc_view, &[b], &rec_opts)?;
+                        pc.recognized.entry(idx).or_insert(out)
                     }
-                    pc.recognized.insert(idx, found);
-                }
+                };
+                lines.extend(found.iter().map(|line| ocr::Line {
+                    text: line.text.clone(),
+                    score: line.score,
+                    rect: to_sel(line.rect, local_sel),
+                }));
             }
             BoxRel::Edge(rel_clip) => {
                 edge += 1;
-                let (mut out, _) = engine.recognize_rects(job_view, &[rel_clip], &rec_opts)?;
-                if let Some(line) = out.pop() {
-                    lines.push(line);
-                }
+                let (out, _) = engine.recognize_rects(job_view, &[rel_clip], &rec_opts)?;
+                lines.extend(out);
             }
             BoxRel::Outside => {}
         }
@@ -1132,7 +1125,7 @@ mod tests {
 
     /// 译文图效果预览，写到 .delegate/tmp/preview-*.png：
     /// cargo test --release render_preview -- --ignored --nocapture
-    /// 另外的图用环境变量 TRANSLAY_PREVIEW 给，分号分隔，按 96 DPI 处理。
+    /// 另外的图用环境变量 TRANSLAY_PREVIEW 给，分号分隔，按 96 DPI 处理（TRANSLAY_PREVIEW_DPI 可改）。
     #[test]
     #[ignore]
     fn render_preview() {
@@ -1161,6 +1154,11 @@ mod tests {
                 case_dpi(name),
             ));
         }
+        // TRANSLAY_PREVIEW_DPI 改这些图的 DPI：比如 128 时检测缩到 0.75，和 2560 宽的屏幕整屏检测一样
+        let preview_dpi = std::env::var("TRANSLAY_PREVIEW_DPI")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(96);
         if let Ok(list) = std::env::var("TRANSLAY_PREVIEW") {
             for p in list.split(';').filter(|p| !p.is_empty()) {
                 let path = std::path::PathBuf::from(p);
@@ -1173,7 +1171,7 @@ mod tests {
                         height,
                         data,
                     },
-                    96,
+                    preview_dpi,
                 ));
             }
         }

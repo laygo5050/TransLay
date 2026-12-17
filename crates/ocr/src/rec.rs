@@ -177,25 +177,49 @@ fn argmax(row: &[f32]) -> (usize, f32) {
     (best_i, best_p)
 }
 
-/// 行首行尾低于这个置信度的字符当成图标读出来的，去掉（"□ TransLay"、"8°main"）。
-/// 正常文字的字符几乎都在 0.9 以上，图标读出来的多在 0.4–0.6。
-const EDGE_LOW: f32 = 0.6;
-/// 行首行尾单独成词的一个字符（后面或前面隔着空格），低于这个置信度也去掉：
-/// 笔记本图标会被读成 "B"，置信度 0.82。真的单字母词（A、I）和编号一般在 0.95 以上。
-const EDGE_SOLO: f32 = 0.9;
-/// 每头最多去掉几个字符。再多就更可能是整行字都淡（艺术字、低对比度），一个都不去。
+// 图标（文件夹、电脑、分支、复选框、输入框里的光标）常被框进文字框，识别时被硬读成字符，
+// 而且排在一行里时会把几个标签连成一句话（"□ TransLay 马 Local 8° main"）。
+// 光靠置信度分不清：图标读出的 "°" 可以有 0.92，被光标压住的真字母 "T" 只有 0.40。
+// 所以按词看，再结合字符本身：英文行里单独冒出来的汉字、单独的符号、不是 a/A/I 的单个字母。
+
+/// 单独成词的一个字符低于这个置信度、又像图标（见 `icon_token`）时当图标；
+/// 也是“清楚的字”的下限。分隔符（"/"、"|"、"+"）一般在 0.95 以上。
+const SOLO_LOW: f32 = 0.9;
+/// 单独成词的一个字母（a、A、I 以外）低于这个置信度时当图标：笔记本图标常读成 "B"，
+/// 置信度能到 0.95；正文里单独的字母（"Plan B"、"3 x 4"）一般在 0.99 左右。
+const SOLO_LETTER_LOW: f32 = 0.97;
+/// 词头词尾粘着的、带符号的一串字符低于这个置信度时当图标（"8°main"、"|Type"）。
+const ATTACHED_LOW: f32 = 0.6;
+/// 词头词尾最多去掉几个字符，再多就更可能是整行字都淡，一个都不去。
 const EDGE_MAX: usize = 3;
+
+/// 一行里认出来的一段文字。行中间的图标会把一行拆成几段，各段算各自的框。
+pub(crate) struct Segment {
+    pub text: String,
+    pub score: f32,
+    /// 这一段从哪个时间步开始（可以是小数）；None 表示从行首开始
+    pub left: Option<f32>,
+    /// 这一段到哪个时间步结束；None 表示到行尾
+    pub right: Option<f32>,
+}
 
 /// 一行的解码结果。
 pub(crate) struct Decoded {
-    pub text: String,
-    pub score: f32,
-    /// 去掉了开头的图标字符时，剩下的文字从哪个时间步开始（可以是小数）
-    pub cut_left: Option<f32>,
-    /// 去掉了结尾的图标字符时，剩下的文字到哪个时间步结束
-    pub cut_right: Option<f32>,
+    pub segments: Vec<Segment>,
     /// 这一行的时间步总数
     pub steps: usize,
+}
+
+impl Decoded {
+    /// 测试用：所有段拼起来
+    #[cfg(test)]
+    fn text(&self) -> String {
+        self.segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
 }
 
 /// 一个输出字符：类别、置信度，以及它占的时间步（重复帧合并后的第一帧和最后一帧）。
@@ -210,6 +234,35 @@ struct CtcAcc<'a> {
     dict: &'a [String],
     pieces: Vec<Piece>,
     prev: usize,
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF)
+}
+
+/// 正文里常见的标点和运算符：识别得再不确定也不当图标（`factory:`、`// skip`、`3200 × 2000`）。
+/// 图标读出来的多是 □、°、® 这类正文里少见的符号。
+fn text_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '×' | '÷'
+                | '·'
+                | '•'
+                | '–'
+                | '—'
+                | '…'
+                | '‘'
+                | '’'
+                | '“'
+                | '”'
+                | '«'
+                | '»'
+                | '¥'
+                | '€'
+                | '£'
+        )
+        || matches!(c as u32, 0x3000..=0x303F | 0xFF01..=0xFF65)
 }
 
 impl<'a> CtcAcc<'a> {
@@ -242,91 +295,211 @@ impl<'a> CtcAcc<'a> {
         });
     }
 
-    fn is_space(&self, piece: &Piece) -> bool {
-        piece.class == self.dict.len() + 1
+    fn is_space(&self, i: usize) -> bool {
+        self.pieces[i].class == self.dict.len() + 1
     }
 
-    /// 在 `[lo, hi)` 里从一头去掉图标字符。`from_left` 时返回新的 lo，否则返回新的 hi。
-    fn trim_from(&self, lo: usize, hi: usize, from_left: bool) -> usize {
-        let at = |k: usize| if from_left { lo + k } else { hi - 1 - k };
-        let n = hi - lo;
-        let mut k = 0usize;
-        let mut removed = 0usize;
-        let mut keep = 0usize;
-        let mut symbol = false;
-        while k < n {
-            let piece = &self.pieces[at(k)];
-            if self.is_space(piece) {
-                k += 1;
-                continue;
+    /// 字符本身；空格是 None
+    fn ch(&self, i: usize) -> Option<char> {
+        if self.is_space(i) {
+            return None;
+        }
+        let s = &self.dict[self.pieces[i].class - 1];
+        let mut it = s.chars();
+        match (it.next(), it.next()) {
+            (Some(c), None) => Some(c),
+            // 字典里没有多字符的项；万一有，当成普通字母
+            _ => Some('a'),
+        }
+    }
+
+    /// 正文里少见的符号（见 `text_punct`）
+    fn is_odd(&self, i: usize) -> bool {
+        self.ch(i)
+            .is_some_and(|c| !c.is_alphanumeric() && !text_punct(c))
+    }
+
+    /// 整个词（`[s, e)`，不含空格）是不是图标读出来的。
+    fn icon_token(&self, s: usize, e: usize, latin_line: bool) -> bool {
+        let n = e - s;
+        let min_p = self.pieces[s..e].iter().map(|p| p.p).fold(1.0f32, f32::min);
+        if n == 1 {
+            let c = self.ch(s).unwrap_or('a');
+            if c.is_ascii_alphabetic() {
+                return min_p < SOLO_LETTER_LOW && !matches!(c, 'a' | 'A' | 'I');
             }
-            let solo = k + 1 < n && self.is_space(&self.pieces[at(k + 1)]);
-            if piece.p < EDGE_LOW || (solo && piece.p < EDGE_SOLO) {
-                removed += 1;
-                symbol |= !self.dict[piece.class - 1]
-                    .chars()
-                    .all(char::is_alphanumeric);
-                k += 1;
-                keep = k;
-                continue;
-            }
-            break;
+            return min_p < SOLO_LOW && (self.is_odd(s) || (latin_line && is_cjk(c)));
         }
-        // 全去光了，或者去得太多：一个都不去
-        if removed == 0 || removed > EDGE_MAX || k >= n {
-            return if from_left { lo } else { hi };
+        if min_p >= SOLO_LOW {
+            return false;
         }
-        // 紧贴着正文、本身又是字母数字的（"CoI 17" 末尾的 7）多半是真字，只是认得不太准。
-        // 图标要么读出符号（"□"、"8°" 里的 "°"），要么和正文隔着空格（"B Local"）。
-        let separated = k > keep;
-        if !symbol && !separated {
-            return if from_left { lo } else { hi };
+        // "8°" 这样的短串：带少见的符号、没有字母
+        n <= EDGE_MAX
+            && (s..e).any(|i| self.is_odd(i))
+            && !(s..e).any(|i| self.ch(i).is_some_and(|c| c.is_alphabetic()))
+    }
+
+    /// 词头粘着的图标字符有几个（"8°main" 是 2，"|Type" 是 1）。
+    fn attached_head(&self, s: usize, e: usize, first_token: bool) -> usize {
+        // 输入框里的光标常被读成 l、I、|、1，紧挨着后面一个大写字母
+        if first_token
+            && e - s >= 3
+            && self.pieces[s].p < SOLO_LOW
+            && matches!(self.ch(s), Some('l' | 'I' | '|' | '1' | '!'))
+            && self.ch(s + 1).is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return 1;
         }
-        if from_left { lo + keep } else { hi - keep }
+        let run = (s..e)
+            .take_while(|&i| self.pieces[i].p < ATTACHED_LOW)
+            .count();
+        if self.attached_icon(s..s + run, s + run..e) {
+            run
+        } else {
+            0
+        }
+    }
+
+    /// 词尾粘着的图标字符有几个。
+    fn attached_tail(&self, s: usize, e: usize) -> usize {
+        let run = (s..e)
+            .rev()
+            .take_while(|&i| self.pieces[i].p < ATTACHED_LOW)
+            .count();
+        if self.attached_icon(e - run..e, s..e - run) {
+            run
+        } else {
+            0
+        }
+    }
+
+    /// 词头（词尾）一串置信度低的字符 `run` 是不是粘在词 `rest` 上的图标：
+    /// 带少见的符号（"8°main"），或者至少两个、而词的其余部分都很清楚（"a18main"）。
+    /// 只有一个、又是字母数字的不算（"CoI 17" 末尾的 7）。
+    fn attached_icon(&self, run: std::ops::Range<usize>, rest: std::ops::Range<usize>) -> bool {
+        let n = run.len();
+        if n == 0 || n > EDGE_MAX || rest.is_empty() {
+            return false;
+        }
+        let odd = run.clone().any(|i| self.is_odd(i));
+        let clear_rest = rest.len() >= 2 && rest.clone().all(|i| self.pieces[i].p >= SOLO_LOW);
+        odd || (n >= 2 && clear_rest)
     }
 
     fn finish(self, steps: usize) -> Decoded {
         let n = self.pieces.len();
-        let lo = self.trim_from(0, n, true);
-        let hi = self.trim_from(lo, n, false);
-        // 被去掉的字符和剩下的第一个（最后一个）字符之间的中点
-        let cut_left = (lo > 0).then(|| {
-            let gone = &self.pieces[lo - 1];
-            let first = self.pieces[lo..hi]
-                .iter()
-                .find(|p| !self.is_space(p))
-                .unwrap_or(&self.pieces[lo]);
-            (gone.t1 + 1 + first.t0) as f32 / 2.0
-        });
-        let cut_right = (hi < n).then(|| {
-            let gone = &self.pieces[hi];
-            let last = self.pieces[lo..hi]
-                .iter()
-                .rev()
-                .find(|p| !self.is_space(p))
-                .unwrap_or(&self.pieces[hi - 1]);
-            (last.t1 + 1 + gone.t0) as f32 / 2.0
-        });
-        let kept = &self.pieces[lo..hi];
-        let mut text = String::new();
-        for piece in kept {
-            if self.is_space(piece) {
-                text.push(' ');
-            } else {
-                text.push_str(&self.dict[piece.class - 1]);
+        // 词：连续的非空格字符
+        let mut tokens: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if self.is_space(i) {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < n && !self.is_space(i) {
+                i += 1;
+            }
+            tokens.push((s, i));
+        }
+        // 英文行：有英文字母，而且除了单独成词的字，没有中日韩文字
+        let has_latin = (0..n).any(|i| self.ch(i).is_some_and(|c| c.is_ascii_alphabetic()));
+        let cjk_in_words = tokens
+            .iter()
+            .filter(|(s, e)| e - s > 1)
+            .any(|&(s, e)| (s..e).any(|i| self.ch(i).is_some_and(is_cjk)));
+        let latin_line = has_latin && !cjk_in_words;
+
+        // 每个词留下的部分，以及前后有没有被去掉的东西（要在那里断开）
+        let mut kept: Vec<Option<(usize, usize)>> = Vec::with_capacity(tokens.len());
+        for (k, &(s, e)) in tokens.iter().enumerate() {
+            if self.icon_token(s, e, latin_line) {
+                kept.push(None);
+                continue;
+            }
+            let head = self.attached_head(s, e, k == 0);
+            let tail = self.attached_tail(s + head, e);
+            kept.push(Some((s + head, e - tail)));
+        }
+        let whole = || Decoded {
+            segments: vec![self.segment(0, n, None, None)],
+            steps,
+        };
+        if kept.iter().all(Option::is_none) {
+            // 全当成图标了：多半判断错了，原样留着
+            return whole();
+        }
+
+        let mut segments = Vec::new();
+        // 当前段：第一个和最后一个留下的字符，以及开头前面被去掉的最后一个字符
+        let mut cur: Option<(usize, usize, Option<usize>)> = None;
+        let mut last_removed: Option<usize> = None;
+        for (&(s, e), keep) in tokens.iter().zip(&kept) {
+            let Some((ks, ke)) = *keep else {
+                if let Some((a, b, before)) = cur.take() {
+                    segments.push(self.segment(a, b, before, Some(s)));
+                }
+                last_removed = Some(e - 1);
+                continue;
+            };
+            if ks > s {
+                // 词头有图标：在这里断开
+                if let Some((a, b, before)) = cur.take() {
+                    segments.push(self.segment(a, b, before, Some(s)));
+                }
+                last_removed = Some(ks - 1);
+            }
+            match &mut cur {
+                Some((_, b, _)) => *b = ke,
+                None => cur = Some((ks, ke, last_removed)),
+            }
+            if ke < e {
+                // 词尾有图标：在这里断开
+                if let Some((a, b, before)) = cur.take() {
+                    segments.push(self.segment(a, b, before, Some(ke)));
+                }
+                last_removed = Some(e - 1);
             }
         }
-        let score = if kept.is_empty() {
-            0.0
+        if let Some((a, b, before)) = cur.take() {
+            segments.push(self.segment(a, b, before, None));
+        }
+        segments.retain(|seg| !seg.text.is_empty());
+        if segments.is_empty() {
+            return whole();
+        }
+        Decoded { segments, steps }
+    }
+
+    /// `[a, b)` 这些字符组成一段。`before` 是这段前面被去掉的最后一个字符，
+    /// `after` 是这段后面被去掉的第一个字符，用来算这段的左右边界。
+    fn segment(&self, a: usize, b: usize, before: Option<usize>, after: Option<usize>) -> Segment {
+        let mut text = String::new();
+        for i in a..b {
+            match self.ch(i) {
+                None => text.push(' '),
+                Some(_) => text.push_str(&self.dict[self.pieces[i].class - 1]),
+            }
+        }
+        let score = if b > a {
+            self.pieces[a..b].iter().map(|p| p.p).sum::<f32>() / (b - a) as f32
         } else {
-            kept.iter().map(|p| p.p).sum::<f32>() / kept.len() as f32
+            0.0
         };
-        Decoded {
+        let first = (a..b).find(|&i| !self.is_space(i));
+        let last = (a..b).rev().find(|&i| !self.is_space(i));
+        // 被去掉的字符和留下的第一个（最后一个）字符之间的中点
+        let left = before
+            .zip(first)
+            .map(|(r, f)| (self.pieces[r].t1 + 1 + self.pieces[f].t0) as f32 / 2.0);
+        let right = after
+            .zip(last)
+            .map(|(r, l)| (self.pieces[l].t1 + 1 + self.pieces[r].t0) as f32 / 2.0);
+        Segment {
             text: text.trim().to_string(),
             score,
-            cut_left,
-            cut_right,
-            steps,
+            left,
+            right,
         }
     }
 }
@@ -424,11 +597,13 @@ mod tests {
         probs.extend(row(classes, 1, 0.7)); // 重复 a，丢掉
         probs.extend(row(classes, 0, 0.95)); // 空白
         probs.extend(row(classes, 2, 0.6)); // b
-        probs.extend(row(classes, 3, 0.5)); // 空格，末尾会被 trim
+        probs.extend(row(classes, 3, 0.5)); // 空格，末尾会被 trim，不算进置信度
         let d = ctc_decode(&probs, classes, &dict);
-        assert_eq!(d.text, "ab");
-        assert!((d.score - (0.8 + 0.6 + 0.5) / 3.0).abs() < 1e-5);
-        assert_eq!((d.cut_left, d.cut_right, d.steps), (None, None, 6));
+        assert_eq!(d.text(), "ab");
+        assert_eq!(d.steps, 6);
+        let seg = &d.segments[0];
+        assert!((seg.score - (0.8 + 0.6) / 2.0).abs() < 1e-5);
+        assert_eq!((seg.left, seg.right), (None, None));
 
         // 空白把两个 a 隔开，两个都留
         let mut probs = Vec::new();
@@ -436,97 +611,151 @@ mod tests {
         probs.extend(row(classes, 0, 0.9));
         probs.extend(row(classes, 1, 0.65));
         let d = ctc_decode(&probs, classes, &dict);
-        assert_eq!(d.text, "aa");
-        assert!((d.score - (0.7 + 0.65) / 2.0).abs() < 1e-5);
+        assert_eq!(d.text(), "aa");
+        assert!((d.segments[0].score - (0.7 + 0.65) / 2.0).abs() < 1e-5);
 
         // 只有空白
         let probs = row(classes, 0, 0.99);
         let d = ctc_decode(&probs, classes, &dict);
-        assert_eq!(d.text, "");
-        assert_eq!(d.score, 0.0);
+        assert_eq!(d.text(), "");
+        assert_eq!(d.segments[0].score, 0.0);
 
-        // 首尾空格去掉，中间空格留着；置信度按去掉之前的步算
+        // 首尾空格去掉，中间空格留着；置信度按这一段自己的字（含中间空格）算
         let mut probs = Vec::new();
         probs.extend(row(classes, 3, 0.9));
-        probs.extend(row(classes, 1, 0.95));
+        probs.extend(row(classes, 1, 0.99));
         probs.extend(row(classes, 3, 0.6));
-        probs.extend(row(classes, 2, 0.95));
+        probs.extend(row(classes, 2, 0.99));
         probs.extend(row(classes, 3, 0.5));
         let d = ctc_decode(&probs, classes, &dict);
-        assert_eq!(d.text, "a b");
-        assert!((d.score - (0.9 + 0.95 + 0.6 + 0.95 + 0.5) / 5.0).abs() < 1e-5);
+        assert_eq!(d.text(), "a b");
+        assert!((d.segments[0].score - (0.99 + 0.6 + 0.99) / 3.0).abs() < 1e-5);
     }
 
-    /// 0 空白，1 a，2 b，3 □（当图标），4 空格
-    fn decode_steps(steps: &[(usize, f32)]) -> Decoded {
-        let dict = vec!["a".to_string(), "b".to_string(), "□".to_string()];
-        let mut probs = Vec::new();
-        for &(idx, p) in steps {
-            probs.extend(row(5, idx, p));
+    /// 按字符和置信度造一行：每个字符占一个时间步，后面跟一个空白步（第 k 个字符在第 2k 步）。
+    fn decode_chars(chars: &[(&str, f32)]) -> Decoded {
+        let mut dict: Vec<String> = Vec::new();
+        for (c, _) in chars {
+            if *c != " " && !dict.iter().any(|d| d == c) {
+                dict.push((*c).to_string());
+            }
         }
-        ctc_decode(&probs, 5, &dict)
+        let classes = dict.len() + 2;
+        let mut probs = Vec::new();
+        for &(c, p) in chars {
+            let idx = if c == " " {
+                classes - 1
+            } else {
+                dict.iter().position(|d| d == c).unwrap() + 1
+            };
+            probs.extend(row(classes, idx, p));
+            probs.extend(row(classes, 0, 0.99));
+        }
+        ctc_decode(&probs, classes, &dict)
+    }
+
+    fn word(w: &str, p: f32) -> Vec<(&str, f32)> {
+        w.char_indices()
+            .map(|(i, c)| (&w[i..i + c.len_utf8()], p))
+            .collect()
     }
 
     #[test]
-    fn edge_icons_are_trimmed() {
-        // "□ ab"：开头低置信度的图标字符去掉，切点在图标最后一帧和 a 第一帧之间
-        let d = decode_steps(&[
-            (3, 0.42),
-            (3, 0.42),
-            (0, 0.9),
-            (4, 0.9),
-            (1, 0.99),
-            (2, 0.99),
-        ]);
-        assert_eq!(d.text, "ab");
-        assert_eq!(d.cut_left, Some((1 + 1 + 4) as f32 / 2.0));
-        assert_eq!(d.cut_right, None);
-        assert!((d.score - (0.9 + 0.99 + 0.99) / 3.0).abs() < 1e-5);
-
-        // "□□ab"：紧贴着的两个低置信度字符
-        let d = decode_steps(&[(3, 0.5), (0, 0.9), (3, 0.55), (1, 0.99), (2, 0.99)]);
-        assert_eq!(d.text, "ab");
-
-        // 单独成词、置信度不够高的一个字符（图标读成字母）：开头结尾都去
-        let d = decode_steps(&[
-            (2, 0.82),
-            (4, 0.9),
-            (1, 0.99),
-            (1, 0.99),
-            (0, 0.9),
-            (1, 0.99),
-            (4, 0.9),
-            (3, 0.85),
-        ]);
-        assert_eq!(d.text, "aa");
-        assert!(d.cut_left.is_some() && d.cut_right.is_some());
-
-        // 置信度高的单字母词留着（"a b"）
-        let d = decode_steps(&[(1, 0.97), (4, 0.9), (2, 0.99)]);
-        assert_eq!(d.text, "a b");
-        assert_eq!((d.cut_left, d.cut_right), (None, None));
-
-        // 中间的低置信度字符不动
-        let d = decode_steps(&[(1, 0.99), (3, 0.3), (2, 0.99)]);
-        assert_eq!(d.text, "a□b");
-
-        // 紧贴着正文的低置信度字母数字留着（"CoI 17" 末尾的 7）
-        let d = decode_steps(&[(1, 0.99), (0, 0.9), (2, 0.99), (1, 0.55)]);
-        assert_eq!(d.text, "aba");
-        assert_eq!(d.cut_right, None);
+    fn icons_between_labels_split_the_line() {
+        // 整屏检测把一排标签框成一个框："□ TransLay 马 Local 8° main"
+        let mut chars = vec![("□", 0.58), (" ", 0.88)];
+        chars.extend(word("TransLay", 0.99));
+        chars.extend([(" ", 0.9), ("马", 0.40), (" ", 0.94)]);
+        chars.extend(word("Local", 0.99));
+        chars.extend([(" ", 0.9), ("8", 0.68), ("°", 0.92), (" ", 0.48)]);
+        chars.extend(word("main", 0.98));
+        let d = decode_chars(&chars);
+        assert_eq!(d.text(), "TransLay | Local | main");
+        // 段的边界在去掉的图标和文字之间：□ 占第 0 步（到第 1 步为止），T 在第 4 步
+        assert_eq!(d.segments[0].left, Some((1 + 4) as f32 / 2.0));
+        assert!(d.segments[0].right.is_some());
+        assert!(d.segments[1].left.is_some() && d.segments[1].right.is_some());
+        assert_eq!(d.segments[2].right, None);
     }
 
     #[test]
-    fn edge_trim_gives_up_when_too_much() {
-        // 整行都低：一个都不去
-        let d = decode_steps(&[(1, 0.55), (0, 0.9), (2, 0.5)]);
-        assert_eq!(d.text, "ab");
-        assert_eq!((d.cut_left, d.cut_right), (None, None));
+    fn attached_icons_and_caret() {
+        // 图标紧贴着词："8°main"
+        let mut chars = vec![("8", 0.51), ("°", 0.55)];
+        chars.extend(word("main", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "main");
 
-        // 开头连着 4 个低置信度字符：多半是淡的真字，不去
-        let d = decode_steps(&[(1, 0.5), (2, 0.5), (1, 0.5), (2, 0.5), (1, 0.99), (2, 0.99)]);
-        assert_eq!(d.text, "ababab");
-        assert_eq!(d.cut_left, None);
+        // 输入框里的光标读成 l，紧挨着大写字母
+        let mut chars = vec![("l", 0.83), ("T", 0.40)];
+        chars.extend(word("ype", 0.99));
+        chars.extend([(" ", 0.5), ("/", 0.98), (" ", 0.66)]);
+        chars.extend(word("for", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "Type / for");
+
+        // 笔记本图标读成单独的 B
+        let mut chars = vec![("B", 0.95), (" ", 0.82)];
+        chars.extend(word("Local", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "Local");
+
+        // 分支图标读成 a18，紧贴着 main
+        let mut chars = vec![("a", 0.52), ("1", 0.49), ("8", 0.56)];
+        chars.extend(word("main", 0.98));
+        assert_eq!(decode_chars(&chars).text(), "main");
+    }
+
+    #[test]
+    fn real_text_is_kept() {
+        // 置信度高的单字母词和分隔符留着，不断开
+        let mut chars = vec![("A", 0.8), (" ", 0.9)];
+        chars.extend(word("dog", 0.99));
+        chars.extend([(" ", 0.9), ("|", 0.96), (" ", 0.9)]);
+        chars.extend(word("cat", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "A dog | cat");
+
+        // a、I 置信度不高也留着
+        let mut chars = vec![("I", 0.7), (" ", 0.9)];
+        chars.extend(word("am", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "I am");
+
+        // 常见标点和运算符置信度低也留着
+        let mut chars = word("3200", 0.99);
+        chars.extend([(" ", 0.9), ("×", 0.6), (" ", 0.9)]);
+        chars.extend(word("2000", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "3200 × 2000");
+        let mut chars = word("factory", 0.99);
+        chars.push((":", 0.5));
+        assert_eq!(decode_chars(&chars).text(), "factory:");
+        let mut chars = vec![("/", 0.7), ("/", 0.7), (" ", 0.9)];
+        chars.extend(word("skip", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "// skip");
+
+        // 词中间的低置信度字符不动
+        let chars = [("a", 0.99), ("□", 0.3), ("b", 0.99)];
+        assert_eq!(decode_chars(&chars).text(), "a□b");
+
+        // 紧贴着词、本身是字母数字的低置信度字符留着（"CoI 17" 末尾的 7）
+        let chars = [("1", 0.99), ("7", 0.55)];
+        assert_eq!(decode_chars(&chars).text(), "17");
+        let mut chars = word("Plan", 0.99);
+        chars.extend([(" ", 0.9), ("B", 0.99)]);
+        assert_eq!(decode_chars(&chars).text(), "Plan B");
+        // 词的其余部分也不清楚：不去
+        let chars = [("a", 0.5), ("b", 0.5), ("c", 0.8), ("d", 0.99)];
+        assert_eq!(decode_chars(&chars).text(), "abcd");
+
+        // 中文行里单独的低置信度汉字不当图标
+        let mut chars = word("识", 0.55);
+        chars.push((" ", 0.9));
+        chars.extend(word("表格", 0.99));
+        assert_eq!(decode_chars(&chars).text(), "识 表格");
+
+        // 整行都淡（没有符号）：不去
+        let chars = [("a", 0.5), ("b", 0.5), ("c", 0.5), ("d", 0.5), ("e", 0.99)];
+        assert_eq!(decode_chars(&chars).text(), "abcde");
+
+        // 全是图标：原样留着
+        let chars = [("□", 0.4)];
+        assert_eq!(decode_chars(&chars).text(), "□");
     }
 
     #[test]

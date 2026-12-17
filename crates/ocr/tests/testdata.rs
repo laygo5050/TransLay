@@ -19,7 +19,12 @@ fn testdata_cer() {
     let opts = Options::default();
     let mut engine = Engine::new(&models, &opts).expect("加载模型");
     let mut failed = Vec::new();
-    for case in cases.iter().filter(|c| c.name != "fullscreen-ui-1x") {
+    // OCR_DUMP=文件：把每张图识别出的每一行（框和文字）写进去，改识别逻辑前后对比用
+    let mut dump = String::new();
+    for case in &cases {
+        if case.name == "fullscreen-ui-1x" && std::env::var_os("OCR_DUMP").is_none() {
+            continue;
+        }
         let (w, h, bgra) =
             common::load_png(&root.join("testdata").join(&case.image)).expect("读图");
         let img = Image {
@@ -29,12 +34,25 @@ fn testdata_cer() {
             bgra: &bgra,
         };
         let (lines, _) = engine.recognize(&img, &opts).expect(&case.name);
+        for l in &lines {
+            let r = l.rect;
+            dump += &format!(
+                "{} {},{},{},{} {}\n",
+                case.name, r[0], r[1], r[2], r[3], l.text
+            );
+        }
+        if case.name == "fullscreen-ui-1x" {
+            continue;
+        }
         let hyp: String = lines.iter().map(|l| l.text.as_str()).collect();
         let score = cer(&case.lines.concat(), &hyp);
         println!("{} CER {score:.4}", case.name);
         if score > 0.02 {
             failed.push(format!("{} CER {score:.4}\nhyp: {hyp}", case.name));
         }
+    }
+    if let Some(path) = std::env::var_os("OCR_DUMP") {
+        std::fs::write(path, dump).expect("写 OCR_DUMP");
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
