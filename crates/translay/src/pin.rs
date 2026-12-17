@@ -224,15 +224,11 @@ impl PinWindow {
                     }
                 }
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                if self.drag_offset.take().is_some() {
-                    unsafe {
-                        if GetCapture() == self.hwnd {
-                            let _ = ReleaseCapture();
-                        }
-                    }
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.drag_offset.take().is_some() => unsafe {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
                 }
-            }
+            },
             _ => {}
         }
     }

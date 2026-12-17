@@ -17,10 +17,14 @@ use crate::gfx::Gfx;
 use crate::layout::{self, Block, Part};
 use crate::{paint, para};
 
-/// 距离最后一次 prepare 或 process 这么久，就释放两个引擎。两个模型加起来要占几百 MB；
-/// 重新加载约 1 秒，但每次弹出遮罩都会先 prepare，加载在用户拖选区的时候就做完了，所以可以放得勤一些。
+/// 一个引擎这么久没用就释放（OCR 和翻译各自计时）。OCR 约 135MB、翻译约 150MB 物理内存；
+/// OCR 每次弹出遮罩都会先加载，在用户拖选区的时候就做完了，所以可以放得勤一些。
 /// 测试时用环境变量 TRANSLAY_IDLE_MS 改短。
 const IDLE: Duration = Duration::from_secs(2 * 60);
+
+/// 这么久之内翻译过，弹出遮罩时就把翻译模型也提前加载上；否则等真要翻译时再加载（约 0.2 秒）。
+/// 只截图不翻译时就不会加载翻译模型，省下它常驻的约 160MB 和加载时约 140MB 的瞬时峰值。
+const MT_WARM: Duration = Duration::from_secs(10 * 60);
 
 /// 有没有模型（OCR 或翻译）加载着。主线程据此判断进程是不是彻底闲下来了。
 static MODELS_LOADED: AtomicBool = AtomicBool::new(false);
@@ -231,7 +235,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
         if let Some(cmd) = pending.pop_front() {
             match cmd {
                 Cmd::Quit => break,
-                Cmd::Prepare => engines.ensure(),
+                Cmd::Prepare => engines.prepare(),
                 Cmd::PrecomputeStart {
                     session,
                     screen_rect,
@@ -278,8 +282,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
             Some(wait) => match rx.recv_timeout(wait) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
-                    engines.release_idle();
-                    precompute = None;
+                    if engines.release_idle() {
+                        precompute = None;
+                    }
+                    // 主线程看 models_loaded()，两个都释放了才修剪工作集
                     let hwnd = HWND(notify as *mut core::ffi::c_void);
                     unsafe {
                         let _ =
@@ -376,8 +382,11 @@ struct Engines {
     mt_error: Option<String>,
     /// 排译文图用。第一次用时建，不随空闲释放（很小）。
     gfx: Option<Gfx>,
-    /// 有引擎占用着内存时才计时；到点释放。
-    last_used: Option<Instant>,
+    /// 各引擎最后使用时间，加载着时才有；到点释放。
+    ocr_used: Option<Instant>,
+    mt_used: Option<Instant>,
+    /// 最后一次真的翻译（不随释放清空），决定弹出时要不要提前加载翻译模型。
+    last_translate: Option<Instant>,
 }
 
 impl Engines {
@@ -388,11 +397,27 @@ impl Engines {
             ocr_error: None,
             mt_error: None,
             gfx: None,
-            last_used: None,
+            ocr_used: None,
+            mt_used: None,
+            last_translate: None,
         }
     }
 
+    /// 弹出遮罩时调用：加载 OCR；最近翻译过的话把翻译模型也加载上。
+    fn prepare(&mut self) {
+        self.ensure_ocr();
+        if self.last_translate.is_some_and(|t| t.elapsed() < MT_WARM) {
+            self.ensure_mt();
+        }
+    }
+
+    #[cfg(test)]
     fn ensure(&mut self) {
+        self.ensure_ocr();
+        self.ensure_mt();
+    }
+
+    fn ensure_ocr(&mut self) {
         if self.ocr.is_none() {
             let dir = models_dir().join("ppocrv5");
             let t = Instant::now();
@@ -408,6 +433,13 @@ impl Engines {
                 }
             }
         }
+        if self.ocr.is_some() {
+            self.ocr_used = Some(Instant::now());
+        }
+        self.update_loaded();
+    }
+
+    fn ensure_mt(&mut self) {
         if self.mt.is_none() {
             let t = Instant::now();
             match load_mt() {
@@ -422,9 +454,15 @@ impl Engines {
                 }
             }
         }
-        // 加载失败时两个都是 None，没有东西要释放，也不开始计时
+        if self.mt.is_some() {
+            self.mt_used = Some(Instant::now());
+        }
+        self.update_loaded();
+    }
+
+    /// 加载失败时引擎是 None，没有东西要释放，也不开始计时
+    fn update_loaded(&self) {
         MODELS_LOADED.store(self.ocr.is_some() || self.mt.is_some(), Ordering::Relaxed);
-        self.touch();
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -454,16 +492,17 @@ impl Engines {
         job: &Job,
         precompute: Option<&mut Precompute>,
     ) -> (Outcome, Option<UpgradeInput>) {
-        self.ensure();
+        // 翻译模型等识别出要翻译的段落时再加载（translate_into），全是中日韩文字就不用加载
+        self.ensure_ocr();
         let res = self.recognize(job, precompute);
-        self.touch();
+        self.touch_ocr();
         res
     }
 
     /// 每次最多只推进一小步（整屏检测，或识别一个完整落入选区的行），以便随时被新命令抢占。
     fn step_precompute(&mut self, pc: &mut Precompute) -> bool {
         if pc.boxes.is_none() {
-            self.ensure();
+            self.ensure_ocr();
             let Some(engine) = self.ocr.as_mut() else {
                 pc.boxes = Some(Vec::new());
                 return false;
@@ -497,7 +536,7 @@ impl Engines {
                     pc.boxes = Some(Vec::new());
                 }
             }
-            self.touch();
+            self.touch_ocr();
             return true;
         }
 
@@ -537,7 +576,7 @@ impl Engines {
             }
         };
         pc.recognized.insert(idx, line);
-        self.touch();
+        self.touch_ocr();
         true
     }
 
@@ -729,15 +768,17 @@ impl Engines {
         }
     }
 
-    /// 需要翻译的段落一次送进去。引擎不可用或出错时，所有 target 保持 None。
+    /// 需要翻译的段落一次送进去，翻译模型没加载就先加载。引擎不可用或出错时，所有 target 保持 None。
     fn translate_into(
-        &self,
+        &mut self,
         paragraphs: &mut [Paragraph],
         todo: &[usize],
     ) -> (String, Option<String>) {
         if todo.is_empty() {
             return ("-".into(), None);
         }
+        self.ensure_mt();
+        self.last_translate = Some(Instant::now());
         let Some((_, translator)) = &self.mt else {
             let err = self
                 .mt_error
@@ -767,31 +808,39 @@ impl Engines {
         }
     }
 
-    fn touch(&mut self) {
-        if self.ocr.is_some() || self.mt.is_some() {
-            self.last_used = Some(Instant::now());
+    fn touch_ocr(&mut self) {
+        if self.ocr.is_some() {
+            self.ocr_used = Some(Instant::now());
         }
     }
 
+    /// 离最早到点的那个引擎还有多久；没有引擎加载着时为 None。
     fn idle_timeout(&self) -> Option<Duration> {
-        let started = self.last_used?;
-        if self.ocr.is_none() && self.mt.is_none() {
-            return None;
+        let left = |used: Option<Instant>| used.map(|t| idle_after().saturating_sub(t.elapsed()));
+        match (left(self.ocr_used), left(self.mt_used)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        Some(idle_after().saturating_sub(started.elapsed()))
     }
 
-    fn release_idle(&mut self) {
-        if self.ocr.is_none() && self.mt.is_none() {
-            return;
+    /// 释放到点的引擎。返回 OCR 是否被释放（提前计算的缓存要跟着丢掉）。
+    fn release_idle(&mut self) -> bool {
+        let due = |used: Option<Instant>| used.is_some_and(|t| t.elapsed() >= idle_after());
+        let ocr_due = due(self.ocr_used);
+        if ocr_due {
+            self.ocr = None;
+            self.ocr_used = None;
+            eprintln!("[worker] idle release: ocr");
         }
-        self.ocr = None;
-        self.mt = None;
-        self.last_used = None;
-        MODELS_LOADED.store(false, Ordering::Relaxed);
-        eprintln!("[worker] idle release");
+        if due(self.mt_used) {
+            self.mt = None;
+            self.mt_used = None;
+            eprintln!("[worker] idle release: mt");
+        }
+        self.update_loaded();
         crate::mem::compact_heap();
         crate::mem::log("models released");
+        ocr_due
     }
 }
 

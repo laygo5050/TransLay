@@ -7,6 +7,7 @@
 //!
 //! `--scheme a`：检测跑完收缩 CPU 内存池。
 //! `--scheme b`：检测会话不用内存池。
+//! `--scheme e`：检测用按需扩容的内存池，跑完收缩（默认）。
 //! 不带 `--scheme` 时是现状（内存池开着，检测后不收缩）。
 
 #[path = "common/mod.rs"]
@@ -33,6 +34,7 @@ enum Scheme {
     Baseline,
     A,
     B,
+    E,
 }
 
 impl Scheme {
@@ -41,6 +43,7 @@ impl Scheme {
             Scheme::Baseline => "baseline",
             Scheme::A => "a",
             Scheme::B => "b",
+            Scheme::E => "e",
         }
     }
 
@@ -49,6 +52,7 @@ impl Scheme {
             Scheme::Baseline => DetArena::Keep,
             Scheme::A => DetArena::Shrink,
             Scheme::B => DetArena::Off,
+            Scheme::E => DetArena::Exact,
         }
     }
 }
@@ -269,10 +273,8 @@ fn parse_scheme(s: &str) -> Result<Scheme, String> {
         "baseline" => Ok(Scheme::Baseline),
         "a" => Ok(Scheme::A),
         "b" => Ok(Scheme::B),
-        "c" | "d" => Err(
-            "方案 C/D 做不了：ort 2.0.0-rc.15 的 CPU 执行器没有 kSameAsRequested 这项设置".into(),
-        ),
-        other => Err(format!("未知方案 {other}，可用 baseline、a、b")),
+        "e" => Ok(Scheme::E),
+        other => Err(format!("未知方案 {other}，可用 baseline、a、b、e")),
     }
 }
 

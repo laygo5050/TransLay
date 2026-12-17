@@ -1,5 +1,6 @@
 //! PP-OCRv5 文字识别（检测 + 识别），基于 ONNX Runtime。
 
+mod arena;
 mod det;
 mod error;
 pub mod eval;
@@ -14,9 +15,10 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use ndarray::Array4;
+use ort::memory::Allocator;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::value::TensorRef;
+use ort::value::{Tensor, TensorRef};
 
 use error::lift;
 use rec::Sample;
@@ -45,6 +47,9 @@ pub enum DetArena {
     Shrink,
     /// 检测会话不用内存池，并关掉 memory pattern
     Off,
+    /// 检测用注册到 Environment 的内存池，按请求的大小扩容（不按 2 的幂翻倍），每次检测后收缩。
+    /// 整屏检测时的峰值提交比 `Shrink` 少约 180MB（实际写到的物理内存差不多，只少二十来 MB）
+    Exact,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +93,7 @@ impl Default for Options {
             score_thresh: 0.5,
             arena: true,
             mem_pattern: false,
-            det_arena: DetArena::Shrink,
+            det_arena: DetArena::Exact,
         }
     }
 }
@@ -117,6 +122,9 @@ pub struct Engine {
     env: ort::environment::Environment,
     det: Session,
     rec: Session,
+    /// 放在会话后面：会话先释放，再注销池子
+    #[allow(dead_code)]
+    env_arena: Option<arena::EnvArena>,
     dict: Vec<String>,
     det_load_ms: f64,
     rec_load_ms: f64,
@@ -151,7 +159,10 @@ fn session(
     path: &Path,
     opts: &Options,
     role: SessionRole,
+    env_arena: bool,
 ) -> Result<Session> {
+    // 识别的行按宽度从窄到宽依次跑，每行都比前一行大一点：按需扩容的池子会每行新开一块，
+    // 常驻反而更多，所以 env_arena 只给检测用
     let mut builder = lift(Session::builder(env))?;
     builder = lift(builder.with_intra_threads(opts.threads))?;
     builder = lift(builder.with_inter_threads(1))?;
@@ -173,6 +184,9 @@ fn session(
         builder = lift(builder.with_execution_providers([
             ort::ep::CPU::default().with_arena_allocator(false).build(),
         ]))?;
+    }
+    if arena && env_arena {
+        builder = lift(builder.with_env_allocators())?;
     }
     #[cfg(feature = "directml")]
     if opts.backend == Backend::DirectMl {
@@ -222,19 +236,44 @@ fn run_f32<R>(
     shrink_cpu_arena: bool,
     use_output: impl FnOnce(&[i64], &[f32]) -> Result<R>,
 ) -> Result<R> {
+    if shrink_cpu_arena {
+        return run_det_shrink(session, data, shape, use_output);
+    }
     let array = lift(Array4::from_shape_vec(shape, data))?;
     let input = lift(TensorRef::from_array_view(&array))?;
-    if shrink_cpu_arena {
-        let mut run = lift(ort::session::RunOptions::new())?;
-        lift(run.set("memory.enable_memory_arena_shrinkage", "cpu:0"))?;
-        let outputs = lift(session.run_with_options(ort::inputs![input], &run))?;
-        let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
-        use_output(out_shape, slice)
-    } else {
-        let outputs = lift(session.run(ort::inputs![input]))?;
-        let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
-        use_output(out_shape, slice)
-    }
+    let outputs = lift(session.run(ort::inputs![input]))?;
+    let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
+    use_output(out_shape, slice)
+}
+
+/// 检测：跑完把 CPU 内存池收缩掉。
+///
+/// 收缩发生在 `Run` 返回之前。普通的 `run` 让 ORT 从池子里给输出（整张概率图）分内存，收缩时它还活着，
+/// 它所在的那块区域（往往是几十 MB 的中间张量留下的空位）就还不回去，每次检测后都会残留三十多 MB。
+/// 所以输入用自己的 Vec、输出用 ORT 默认分配器（不走内存池）预先分好，通过 IoBinding 绑定，
+/// 收缩时池子里已经没有活着的张量，能整块还给系统。
+fn run_det_shrink<R>(
+    session: &mut Session,
+    data: Vec<f32>,
+    shape: [usize; 4],
+    use_output: impl FnOnce(&[i64], &[f32]) -> Result<R>,
+) -> Result<R> {
+    let input_name = session.inputs()[0].name().to_string();
+    let output_name = session.outputs()[0].name().to_string();
+    // 自己持有数据的张量，绑定时不会再复制一份
+    let input = lift(Tensor::from_array((shape, data)))?;
+    let output = lift(Tensor::<f32>::new(
+        &Allocator::default(),
+        [1, 1, shape[2], shape[3]],
+    ))?;
+    let mut binding = lift(session.create_binding())?;
+    lift(binding.bind_input(&input_name, &input))?;
+    lift(binding.bind_output(&output_name, output))?;
+    let mut run = lift(ort::session::RunOptions::new())?;
+    lift(run.set("memory.enable_memory_arena_shrinkage", "cpu:0"))?;
+    let outputs = lift(session.run_binding_with_options(&binding, &run))?;
+    let (out_shape, slice) = lift(outputs[0].try_extract_tensor::<f32>())?;
+    use_output(out_shape, slice)
 }
 
 fn decode_rec(
@@ -256,21 +295,41 @@ fn decode_rec(
 impl Engine {
     pub fn new(models_dir: &Path, opts: &Options) -> Result<Engine> {
         let env = shared_env()?;
+        let env_arena =
+            if opts.det_arena == DetArena::Exact && opts.arena && opts.backend == Backend::Cpu {
+                Some(arena::EnvArena::acquire(&env)?)
+            } else {
+                None
+            };
+        let use_env = env_arena.is_some();
         let t = Instant::now();
-        let det = session(&env, &models_dir.join("det.onnx"), opts, SessionRole::Det)?;
+        let det = session(
+            &env,
+            &models_dir.join("det.onnx"),
+            opts,
+            SessionRole::Det,
+            use_env,
+        )?;
         let det_load_ms = elapsed_ms(t);
         let t = Instant::now();
-        let rec = session(&env, &models_dir.join("rec.onnx"), opts, SessionRole::Rec)?;
+        let rec = session(
+            &env,
+            &models_dir.join("rec.onnx"),
+            opts,
+            SessionRole::Rec,
+            false,
+        )?;
         let rec_load_ms = elapsed_ms(t);
         let dict = load_dict(&models_dir.join("dict.txt"))?;
         Ok(Engine {
             env,
             det,
             rec,
+            env_arena,
             dict,
             det_load_ms,
             rec_load_ms,
-            det_shrink: opts.det_arena == DetArena::Shrink,
+            det_shrink: matches!(opts.det_arena, DetArena::Shrink | DetArena::Exact),
         })
     }
 

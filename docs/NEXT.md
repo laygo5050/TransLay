@@ -20,7 +20,8 @@
 | 0009/0010 细节修复：属性条夹屏、Shift 实时预览、UTF-16 代理对、输入法候选框、`build-bergamot.ps1` `/utf-8` | `ee42f9e` |
 | 提前计算（`ocr::Engine::detect`/`recognize_rects`、拖选区预识别）与屏幕贴图（`pin.rs`、托盘关闭贴图） | `bbb961b` |
 | Google 在线翻译异步增强（`google.rs`、托盘开关）与便携发布打包（`tools/package.ps1`） | `c142733` |
-| 内存优化：遮罩深度休眠 + Win+Shift 提前重建、抓帧跳过无画面帧（修唤醒黑屏）、OCR 检测后收缩内存池与识别免复制（0011）、DirectML 延迟加载、Bergamot 扩容步长（0012）、模型空闲 2 分钟释放、`[mem]` 日志、bench 的 sleep 模式 | 本次提交 |
+| 内存优化：遮罩深度休眠 + Win+Shift 提前重建、抓帧跳过无画面帧（修唤醒黑屏）、OCR 检测后收缩内存池与识别免复制（0011）、DirectML 延迟加载、Bergamot 扩容步长（0012）、模型空闲 2 分钟释放、`[mem]` 日志、bench 的 sleep 模式 | `f9e1ed8` |
+| 内存再压：检测内存池按需扩容（`ocr/src/arena.rs`）、检测输出放池子外面、翻译模型按需加载（只截图不加载）、两个模型分开计时释放、测量程序 `translay/examples/models_mem.rs` | 本次提交 |
 
 现在的程序能做的：常驻托盘，按 Win+Shift+A 弹出冻结的暗屏（后台同步做整屏检测和拖选区提前识别），框选后选区旁边出现按钮栏：
 
@@ -30,9 +31,9 @@
 - 「✓ 复制」、回车或 Ctrl+C：复制图片（带译文和标注）；Ctrl+S 保存 PNG；Esc 关闭。
 - 发布打包：`tools/package.ps1` 生成免安装便携目录 `dist/TransLay/`（含 exe、Bergamot DLL、VC++ 运行库、OCR/MT 模型和第三方许可证）。
 
-程序启动到就绪约 100–200ms。第一次翻译要加载模型，慢半秒左右（弹出时就在后台加载，拖选区的工夫通常已经加载完）。
+程序启动到就绪约 100–200ms。OCR 在弹出时就在后台加载，拖选区的工夫通常已经加载完；翻译模型等按翻译时才加载，隔 10 分钟以上的第一次翻译要多等约 0.2 秒，10 分钟内翻译过的话弹出时就提前加载。
 
-内存：遮罩收起 60 秒后深度休眠，任务管理器里只剩约 3MB；休眠后正常节奏按 Win+Shift+A 弹出仍是约 20ms（按下 Win+Shift 时就开始重建），三个键同时按下的最坏情况约 100ms。实测和做法见 ARCHITECTURE 的"深度休眠"和"内存"两节。
+内存：用的时候两个模型合计约 285MB 工作集（OCR 约 135MB、翻译约 150MB，只截图不翻译时没有翻译那份），各自空闲 2 分钟释放。遮罩收起 60 秒后深度休眠，任务管理器里只剩约 3MB；休眠后正常节奏按 Win+Shift+A 弹出仍是约 20ms（按下 Win+Shift 时就开始重建），三个键同时按下的最坏情况约 100ms。实测和做法见 ARCHITECTURE 的"深度休眠"和"内存"两节。
 
 ## 用户这几次提的要求（新会话照做）
 
@@ -87,7 +88,7 @@
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-bergamot.ps1
    ```
 
-   没有 DLL 或模型时，`crates/mt` 的测试会跳过，不算失败。
+   没有 DLL 或模型时，`crates/mt` 的测试会跳过，不算失败。`deps/` 不进仓库，**拉到 `tools/build-bergamot.ps1` 有改动的提交后要重跑一次**，否则用的还是旧 DLL（例如没有 0012 补丁时私有提交多 230MB）。
 4. `cargo build`、`cargo test --release`。第一次编译 `ocr` 会从 `cdn.pyke.io` 下载约 31MB 的 ONNX Runtime 静态库（自动校验）。
 5. 确认 Grok 能用：
 
