@@ -14,6 +14,7 @@ mod layout;
 mod overlay;
 mod paint;
 mod para;
+mod pin;
 mod toolbar;
 mod tray;
 mod worker;

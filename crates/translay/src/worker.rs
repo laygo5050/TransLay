@@ -1,12 +1,13 @@
 //! 后台识别和翻译。主线程只发命令、取结果，不等模型跑完。
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::app::WM_APP_RESULT;
@@ -20,6 +21,7 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 
 pub struct Job {
     pub id: u64,
+    pub rect: RECT,
     pub image: Image,
     pub dpi: u32,
 }
@@ -41,6 +43,17 @@ pub struct Outcome {
 
 enum Cmd {
     Prepare,
+    PrecomputeStart {
+        session: u64,
+        screen_rect: RECT,
+        dpi: u32,
+        image: Image,
+    },
+    PrecomputeHint {
+        session: u64,
+        rect: RECT,
+    },
+    CancelPrecompute,
     Submit(Job),
     Quit,
 }
@@ -75,6 +88,26 @@ impl Worker {
         let _ = self.tx.send(Cmd::Prepare);
     }
 
+    /// 遮罩弹出后异步送来当前屏幕画面，后台先做整屏检测。不阻塞。
+    pub fn precompute_start(&self, session: u64, screen_rect: RECT, dpi: u32, image: Image) {
+        let _ = self.tx.send(Cmd::PrecomputeStart {
+            session,
+            screen_rect,
+            dpi,
+            image,
+        });
+    }
+
+    /// 框选拖动或松手时提示当前选区（虚拟桌面坐标），后台优先识别完整落入其中的行。
+    pub fn precompute_hint(&self, session: u64, rect: RECT) {
+        let _ = self.tx.send(Cmd::PrecomputeHint { session, rect });
+    }
+
+    /// 遮罩收起时取消预计算，立即释放整屏缓存。
+    pub fn cancel_precompute(&self) {
+        let _ = self.tx.send(Cmd::CancelPrecompute);
+    }
+
     /// 提交一张图。按提交顺序依次处理。不阻塞。
     pub fn submit(&self, job: Job) {
         let _ = self.tx.send(Cmd::Submit(job));
@@ -99,14 +132,138 @@ impl Drop for Worker {
     }
 }
 
+struct Precompute {
+    session: u64,
+    screen_rect: RECT,
+    dpi: u32,
+    image: Image,
+    boxes: Option<Vec<[i32; 4]>>,
+    recognized: HashMap<usize, Option<ocr::Line>>,
+    hint: Option<RECT>,
+}
+
+impl Precompute {
+    fn new(session: u64, screen_rect: RECT, dpi: u32, image: Image) -> Self {
+        Self {
+            session,
+            screen_rect,
+            dpi,
+            image,
+            boxes: None,
+            recognized: HashMap::new(),
+            hint: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxRel {
+    Contained([i32; 4]),
+    Edge([i32; 4]),
+    Outside,
+}
+
+fn rect_fits_screen(sel: RECT, screen: RECT) -> bool {
+    sel.left >= screen.left
+        && sel.top >= screen.top
+        && sel.right <= screen.right
+        && sel.bottom <= screen.bottom
+        && sel.right > sel.left
+        && sel.bottom > sel.top
+}
+
+fn local_sel_in_screen(sel: RECT, screen: RECT) -> [i32; 4] {
+    [
+        sel.left - screen.left,
+        sel.top - screen.top,
+        sel.right - screen.left,
+        sel.bottom - screen.top,
+    ]
+}
+
+fn classify_box(b: [i32; 4], local_sel: [i32; 4]) -> BoxRel {
+    if b[0] >= local_sel[0] && b[1] >= local_sel[1] && b[2] <= local_sel[2] && b[3] <= local_sel[3]
+    {
+        return BoxRel::Contained([
+            b[0] - local_sel[0],
+            b[1] - local_sel[1],
+            b[2] - local_sel[0],
+            b[3] - local_sel[1],
+        ]);
+    }
+    let ix0 = b[0].max(local_sel[0]);
+    let iy0 = b[1].max(local_sel[1]);
+    let ix1 = b[2].min(local_sel[2]);
+    let iy1 = b[3].min(local_sel[3]);
+    if ix1 - ix0 >= 6 && iy1 - iy0 >= 6 {
+        BoxRel::Edge([
+            ix0 - local_sel[0],
+            iy0 - local_sel[1],
+            ix1 - local_sel[0],
+            iy1 - local_sel[1],
+        ])
+    } else {
+        BoxRel::Outside
+    }
+}
+
 fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
     let mut engines = Engines::new();
+    let mut precompute: Option<Precompute> = None;
+    let mut pending: VecDeque<Cmd> = VecDeque::new();
     loop {
+        while let Ok(cmd) = rx.try_recv() {
+            pending.push_back(cmd);
+        }
+        if let Some(cmd) = pending.pop_front() {
+            match cmd {
+                Cmd::Quit => break,
+                Cmd::Prepare => engines.ensure(),
+                Cmd::PrecomputeStart {
+                    session,
+                    screen_rect,
+                    dpi,
+                    image,
+                } => {
+                    precompute = Some(Precompute::new(session, screen_rect, dpi, image));
+                }
+                Cmd::PrecomputeHint { session, rect } => {
+                    if let Some(pc) = precompute.as_mut()
+                        && pc.session == session
+                    {
+                        pc.hint = Some(rect);
+                    }
+                }
+                Cmd::CancelPrecompute => {
+                    precompute = None;
+                }
+                Cmd::Submit(job) => {
+                    let mut outcome = engines.process_job(&job, precompute.as_mut());
+                    outcome.id = job.id;
+                    if tx.send(outcome).is_err() {
+                        break;
+                    }
+                    let hwnd = HWND(notify as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(pc) = precompute.as_mut()
+            && engines.step_precompute(pc)
+        {
+            continue;
+        }
+
         let cmd = match engines.idle_timeout() {
             Some(wait) => match rx.recv_timeout(wait) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     engines.release_idle();
+                    precompute = None;
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -116,21 +273,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
                 Err(_) => break,
             },
         };
-        match cmd {
-            Cmd::Quit => break,
-            Cmd::Prepare => engines.ensure(),
-            Cmd::Submit(job) => {
-                let mut outcome = engines.process(&job.image, job.dpi);
-                outcome.id = job.id;
-                if tx.send(outcome).is_err() {
-                    break;
-                }
-                let hwnd = HWND(notify as *mut core::ffi::c_void);
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_RESULT, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
+        pending.push_back(cmd);
     }
 }
 
@@ -192,14 +335,121 @@ impl Engines {
         self.touch();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn process(&mut self, image: &Image, dpi: u32) -> Outcome {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: image.width as i32,
+            bottom: image.height as i32,
+        };
+        let job = Job {
+            id: 0,
+            rect,
+            image: Image {
+                width: image.width,
+                height: image.height,
+                data: image.data.clone(),
+            },
+            dpi,
+        };
+        self.process_job(&job, None)
+    }
+
+    fn process_job(&mut self, job: &Job, precompute: Option<&mut Precompute>) -> Outcome {
         self.ensure();
-        let outcome = self.recognize(image, dpi);
+        let outcome = self.recognize(&job.image, job.rect, job.dpi, precompute);
         self.touch();
         outcome
     }
 
-    fn recognize(&mut self, image: &Image, dpi: u32) -> Outcome {
+    /// 每次最多只推进一小步（整屏检测，或识别一个完整落入选区的行），以便随时被新命令抢占。
+    fn step_precompute(&mut self, pc: &mut Precompute) -> bool {
+        if pc.boxes.is_none() {
+            self.ensure();
+            let Some(engine) = self.ocr.as_mut() else {
+                pc.boxes = Some(Vec::new());
+                return false;
+            };
+            let view = ocr::Image {
+                width: pc.image.width,
+                height: pc.image.height,
+                stride: pc.image.width as usize * 4,
+                bgra: &pc.image.data,
+            };
+            let opts = ocr::Options {
+                det_max_side: det_max_side(pc.image.width, pc.image.height, pc.dpi),
+                ..ocr::Options::default()
+            };
+            let t = Instant::now();
+            match engine.detect(&view, &opts) {
+                Ok((rects, _)) => {
+                    eprintln!(
+                        "[worker] precompute det {}x{} dpi {} -> {} boxes in {:.0}ms",
+                        pc.image.width,
+                        pc.image.height,
+                        pc.dpi,
+                        rects.len(),
+                        elapsed_ms(t)
+                    );
+                    pc.boxes = Some(rects);
+                }
+                Err(e) => {
+                    eprintln!("[worker] precompute det failed: {e}");
+                    pc.boxes = Some(Vec::new());
+                }
+            }
+            self.touch();
+            return true;
+        }
+
+        let Some(hint) = pc.hint else {
+            return false;
+        };
+        let Some(boxes) = pc.boxes.as_ref() else {
+            return false;
+        };
+        let local_sel = local_sel_in_screen(hint, pc.screen_rect);
+        let next = boxes
+            .iter()
+            .enumerate()
+            .find(|(idx, b)| {
+                !pc.recognized.contains_key(idx)
+                    && matches!(classify_box(**b, local_sel), BoxRel::Contained(_))
+            })
+            .map(|(idx, b)| (idx, *b));
+        let Some((idx, rect)) = next else {
+            return false;
+        };
+        let Some(engine) = self.ocr.as_mut() else {
+            return false;
+        };
+        let view = ocr::Image {
+            width: pc.image.width,
+            height: pc.image.height,
+            stride: pc.image.width as usize * 4,
+            bgra: &pc.image.data,
+        };
+        let opts = ocr::Options::default();
+        let line = match engine.recognize_rects(&view, &[rect], &opts) {
+            Ok((mut lines, _)) => lines.pop(),
+            Err(e) => {
+                eprintln!("[worker] precompute rec failed: {e}");
+                None
+            }
+        };
+        pc.recognized.insert(idx, line);
+        self.touch();
+        true
+    }
+
+    fn recognize(
+        &mut self,
+        image: &Image,
+        rect: RECT,
+        dpi: u32,
+        precompute: Option<&mut Precompute>,
+    ) -> Outcome {
         let (w, h) = (image.width, image.height);
         let side = det_max_side(w, h, dpi);
         let Some(engine) = self.ocr.as_mut() else {
@@ -216,10 +466,6 @@ impl Engines {
             };
         };
 
-        let opts = ocr::Options {
-            det_max_side: side,
-            ..ocr::Options::default()
-        };
         let view = ocr::Image {
             width: w,
             height: h,
@@ -227,9 +473,22 @@ impl Engines {
             bgra: &image.data,
         };
         let t = Instant::now();
-        let recognized = engine.recognize(&view, &opts);
+        let recognized = if let Some(pc) = precompute
+            && pc.boxes.is_some()
+            && rect_fits_screen(rect, pc.screen_rect)
+            && w == (rect.right - rect.left) as u32
+            && h == (rect.bottom - rect.top) as u32
+        {
+            recognize_with_precompute(engine, &view, rect, pc)
+        } else {
+            let opts = ocr::Options {
+                det_max_side: side,
+                ..ocr::Options::default()
+            };
+            engine.recognize(&view, &opts).map(|(lines, _)| lines)
+        };
         let ocr_ms = elapsed_ms(t);
-        let (lines, _) = match recognized {
+        let lines = match recognized {
             Ok(v) => v,
             Err(e) => {
                 eprintln!(
@@ -424,6 +683,66 @@ fn elapsed_ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
+fn recognize_with_precompute(
+    engine: &mut ocr::Engine,
+    job_view: &ocr::Image<'_>,
+    job_rect: RECT,
+    pc: &mut Precompute,
+) -> ocr::Result<Vec<ocr::Line>> {
+    let boxes = pc.boxes.as_deref().unwrap_or(&[]);
+    let local_sel = local_sel_in_screen(job_rect, pc.screen_rect);
+    let pc_view = ocr::Image {
+        width: pc.image.width,
+        height: pc.image.height,
+        stride: pc.image.width as usize * 4,
+        bgra: &pc.image.data,
+    };
+    let rec_opts = ocr::Options::default();
+    let mut lines = Vec::new();
+    let mut hit = 0usize;
+    let mut miss = 0usize;
+    let mut edge = 0usize;
+
+    for (idx, &b) in boxes.iter().enumerate() {
+        match classify_box(b, local_sel) {
+            BoxRel::Contained(rel) => {
+                if let Some(cached) = pc.recognized.get(&idx) {
+                    hit += 1;
+                    if let Some(line) = cached {
+                        lines.push(ocr::Line {
+                            text: line.text.clone(),
+                            score: line.score,
+                            rect: rel,
+                        });
+                    }
+                } else {
+                    miss += 1;
+                    let (mut out, _) = engine.recognize_rects(&pc_view, &[b], &rec_opts)?;
+                    let found = out.pop();
+                    if let Some(line) = &found {
+                        lines.push(ocr::Line {
+                            text: line.text.clone(),
+                            score: line.score,
+                            rect: rel,
+                        });
+                    }
+                    pc.recognized.insert(idx, found);
+                }
+            }
+            BoxRel::Edge(rel_clip) => {
+                edge += 1;
+                let (mut out, _) = engine.recognize_rects(job_view, &[rel_clip], &rec_opts)?;
+                if let Some(line) = out.pop() {
+                    lines.push(line);
+                }
+            }
+            BoxRel::Outside => {}
+        }
+    }
+    eprintln!("[worker] precompute reuse: hit {hit}, miss {miss}, edge {edge}");
+    Ok(lines)
+}
+
 /// 检测最长边：先按 DPI 缩到相当于 100% 的大小，再限制在 32..=1920。dpi 为 0 时当 96。
 fn det_max_side(w: u32, h: u32, dpi: u32) -> u32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
@@ -489,6 +808,104 @@ mod tests {
                 p.source,
                 p.target
             );
+        }
+    }
+
+    #[test]
+    fn precompute_box_classification_and_shift() {
+        let screen = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let sel = RECT {
+            left: 2020,
+            top: 100,
+            right: 2520,
+            bottom: 400,
+        };
+        assert!(rect_fits_screen(sel, screen));
+        let cross = RECT {
+            left: 1900,
+            top: 100,
+            right: 2520,
+            bottom: 400,
+        };
+        assert!(!rect_fits_screen(cross, screen));
+
+        let local = local_sel_in_screen(sel, screen);
+        assert_eq!(local, [100, 100, 600, 400]);
+
+        // 完全在选区内
+        assert_eq!(
+            classify_box([120, 130, 300, 160], local),
+            BoxRel::Contained([20, 30, 200, 60])
+        );
+        // 压到左边界，交集宽 20 >= 6
+        assert_eq!(
+            classify_box([80, 130, 120, 160], local),
+            BoxRel::Edge([0, 30, 20, 60])
+        );
+        // 只擦边 4 像素，忽略
+        assert_eq!(classify_box([80, 130, 104, 160], local), BoxRel::Outside);
+        // 完全在外面
+        assert_eq!(classify_box([10, 10, 80, 40], local), BoxRel::Outside);
+    }
+
+    #[test]
+    fn precompute_matches_direct_process() {
+        if !assets_ready() {
+            eprintln!("跳过");
+            return;
+        }
+        let path = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ocr/testdata/images/en-article.png"
+        ));
+        let (width, height, data) = load_png(&path).unwrap();
+        let dpi = case_dpi("en-article");
+        let full = Image {
+            width,
+            height,
+            data,
+        };
+        let screen_rect = RECT {
+            left: 100,
+            top: 200,
+            right: 100 + width as i32,
+            bottom: 200 + height as i32,
+        };
+
+        let mut engines = Engines::new();
+        let direct = engines.process(&full, dpi);
+
+        let mut pc = Precompute::new(
+            1,
+            screen_rect,
+            dpi,
+            Image {
+                width,
+                height,
+                data: full.data.clone(),
+            },
+        );
+        pc.hint = Some(screen_rect);
+        while engines.step_precompute(&mut pc) {}
+        assert!(pc.boxes.as_ref().is_some_and(|b| !b.is_empty()));
+        assert!(!pc.recognized.is_empty());
+
+        let job = Job {
+            id: 2,
+            rect: screen_rect,
+            image: full,
+            dpi,
+        };
+        let via_pc = engines.process_job(&job, Some(&mut pc));
+        assert_eq!(via_pc.paragraphs.len(), direct.paragraphs.len());
+        for (a, b) in via_pc.paragraphs.iter().zip(direct.paragraphs.iter()) {
+            assert_eq!(a.source, b.source);
+            assert_eq!(a.target, b.target);
         }
     }
 

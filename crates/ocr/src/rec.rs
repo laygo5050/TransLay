@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Image;
-use crate::det::DetBox;
 use crate::resize::{resize_rec, rotate_ccw};
 
 pub(crate) struct Sample {
@@ -18,13 +17,19 @@ pub(crate) fn batch_width(max_ratio: f64, min_width: u32) -> u32 {
     (48.0 * ratio).ceil().max(1.0) as u32
 }
 
-pub(crate) fn crop_boxes(img: &Image<'_>, boxes: &[DetBox]) -> Vec<Sample> {
-    let mut out = Vec::with_capacity(boxes.len());
-    for (index, b) in boxes.iter().enumerate() {
-        let [x0, y0, x1, y1] = b.rect;
+pub(crate) fn crop_rects(img: &Image<'_>, rects: &[[i32; 4]]) -> Vec<Sample> {
+    let mut out = Vec::with_capacity(rects.len());
+    let img_w = img.width as i32;
+    let img_h = img.height as i32;
+    for (index, &[rx0, ry0, rx1, ry1]) in rects.iter().enumerate() {
+        let x0 = rx0.max(0);
+        let y0 = ry0.max(0);
+        let x1 = rx1.min(img_w);
+        let y1 = ry1.min(img_h);
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
+        let rect = [x0, y0, x1, y1];
         let w = (x1 - x0) as u32;
         let h = (y1 - y0) as u32;
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
@@ -39,7 +44,7 @@ pub(crate) fn crop_boxes(img: &Image<'_>, boxes: &[DetBox]) -> Vec<Sample> {
             let (rotated, nw, nh) = rotate_ccw(&bgra, w, h);
             out.push(Sample {
                 index,
-                rect: b.rect,
+                rect,
                 bgra: rotated,
                 width: nw,
                 height: nh,
@@ -47,7 +52,7 @@ pub(crate) fn crop_boxes(img: &Image<'_>, boxes: &[DetBox]) -> Vec<Sample> {
         } else {
             out.push(Sample {
                 index,
-                rect: b.rect,
+                rect,
                 bgra,
                 width: w,
                 height: h,
@@ -334,13 +339,16 @@ mod tests {
             stride: 4,
             bgra: &bgra,
         };
-        let boxes = vec![DetBox { rect: [0, 0, 1, 3] }];
-        let samples = crop_boxes(&img, &boxes);
+        let samples = crop_rects(&img, &[[0, 0, 1, 3]]);
         assert_eq!(samples.len(), 1);
         assert_eq!((samples[0].width, samples[0].height), (3, 1));
         assert_eq!(samples[0].bgra[0], 1);
         assert_eq!(samples[0].bgra[4], 2);
         assert_eq!(samples[0].bgra[8], 3);
         assert_eq!(samples[0].rect, [0, 0, 1, 3]);
+        // 越界矩形应被夹紧，无效矩形跳过
+        let clamped = crop_rects(&img, &[[-2, -1, 5, 2], [2, 0, 4, 2]]);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped[0].rect, [0, 0, 1, 2]);
     }
 }

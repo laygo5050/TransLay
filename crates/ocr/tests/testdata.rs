@@ -38,3 +38,37 @@ fn testdata_cer() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+#[test]
+fn detect_then_recognize_rects_matches_recognize() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let models = root.join("../../models/ppocrv5");
+    if !models.join("det.onnx").is_file() {
+        println!("models/ppocrv5 不存在，跳过集成测试");
+        return;
+    }
+    let cases = common::load_cases(&root.join("testdata/cases.json")).expect("读 cases.json");
+    let case = cases
+        .iter()
+        .find(|c| c.name == "ui-small")
+        .expect("ui-small");
+    let (w, h, bgra) = common::load_png(&root.join("testdata").join(&case.image)).expect("读图");
+    let img = Image {
+        width: w,
+        height: h,
+        stride: w as usize * 4,
+        bgra: &bgra,
+    };
+    let opts = Options::default();
+    let mut engine = Engine::new(&models, &opts).expect("加载模型");
+    let (full, _) = engine.recognize(&img, &opts).expect("recognize");
+    let (rects, _) = engine.detect(&img, &opts).expect("detect");
+    let (split, _) = engine
+        .recognize_rects(&img, &rects, &opts)
+        .expect("recognize_rects");
+    assert_eq!(split.len(), full.len());
+    for (a, b) in split.iter().zip(full.iter()) {
+        assert_eq!(a.text, b.text);
+        assert_eq!(a.rect, b.rect);
+    }
+}

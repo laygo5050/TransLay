@@ -26,8 +26,9 @@ use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result, w};
 use crate::capture::Image;
 use crate::hotkey::Hotkey;
 use crate::overlay::{Overlay, TranslateRequest};
+use crate::pin::{PinAction, PinManager};
 use crate::toolbar::ToolbarCmd;
-use crate::tray::{ID_CAPTURE, ID_EXIT, Tray, TrayEvent};
+use crate::tray::{ID_CAPTURE, ID_CLOSE_PINS, ID_EXIT, Tray, TrayEvent};
 use crate::worker::{Job, Worker};
 
 /// 低级键盘钩子线程发给主窗口的"热键按下"消息。
@@ -39,6 +40,8 @@ pub const WM_APP_RESULT: u32 = WM_APP + 3;
 /// 遮罩收起后弹保存对话框。图像在 pending_save 里，消息本身不带数据。
 /// 对话框会泵消息，必须在 with_app 外面处理。
 pub const WM_APP_SAVE: u32 = WM_APP + 4;
+/// 遮罩显示后在下一条消息读回当前屏幕，交给后台线程提前检测文字。
+pub const WM_APP_PRECOMPUTE: u32 = WM_APP + 5;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
@@ -59,6 +62,9 @@ pub struct App {
     translate_at: Option<(u64, Instant)>,
     /// 等保存对话框取走的图。hide 不会清它。
     pending_save: Option<Image>,
+    pins: PinManager,
+    precompute_session: u64,
+    precompute_active: bool,
     worker: Worker,
 }
 
@@ -95,6 +101,7 @@ pub fn run() -> Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let main = create_main_window(hinst)?;
         let overlay = Overlay::new(hinst)?;
+        let pins = PinManager::new(hinst, overlay.gfx())?;
         let hotkey = Hotkey::install(main)?;
         let tray = Tray::new(main);
         let worker = Worker::start(main);
@@ -113,6 +120,9 @@ pub fn run() -> Result<()> {
                 next_id: 1,
                 translate_at: None,
                 pending_save: None,
+                pins,
+                precompute_session: 0,
+                precompute_active: false,
                 worker,
             })
         });
@@ -175,7 +185,17 @@ impl App {
             let Some(o) = &mut self.overlay else { return };
             match o.show() {
                 Ok(()) => {
+                    self.precompute_session = self.precompute_session.wrapping_add(1);
+                    self.precompute_active = false;
                     self.worker.prepare();
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(self.main),
+                            WM_APP_PRECOMPUTE,
+                            WPARAM(self.precompute_session as usize),
+                            LPARAM(0),
+                        );
+                    }
                     return;
                 }
                 Err(e) => {
@@ -196,7 +216,9 @@ impl App {
     ) -> Option<LRESULT> {
         let result = self.overlay.as_mut()?.handle(hwnd, msg, wparam, lparam);
         self.begin_requested_translate();
+        self.sync_precompute();
         self.flush_save();
+        self.flush_pin();
         result
     }
 
@@ -207,13 +229,16 @@ impl App {
             overlay.command(cmd);
         }
         self.begin_requested_translate();
+        self.sync_precompute();
         self.flush_save();
+        self.flush_pin();
     }
 
     pub(crate) fn on_board_copy(&mut self) {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.on_board_copy();
         }
+        self.sync_precompute();
         self.flush_save();
     }
 
@@ -273,9 +298,43 @@ impl App {
         }
         self.worker.submit(Job {
             id,
+            rect: req.rect,
             image: req.image,
             dpi: req.dpi,
         });
+    }
+
+    fn on_precompute(&mut self, session: u64) {
+        if session != self.precompute_session {
+            return;
+        }
+        let Some((screen_rect, dpi, image)) = self
+            .overlay
+            .as_ref()
+            .filter(|o| o.is_visible())
+            .and_then(|o| o.read_active_screen())
+        else {
+            return;
+        };
+        self.precompute_active = true;
+        self.worker
+            .precompute_start(session, screen_rect, dpi, image);
+    }
+
+    fn sync_precompute(&mut self) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if !overlay.is_visible() {
+            if self.precompute_active {
+                self.precompute_active = false;
+                self.worker.cancel_precompute();
+            }
+            return;
+        }
+        if let Some(rect) = overlay.take_precompute_hint() {
+            self.worker.precompute_hint(self.precompute_session, rect);
+        }
     }
 
     fn on_worker_result(&mut self) {
@@ -315,11 +374,52 @@ impl App {
         }
     }
 
+    /// 遮罩把图放进待钉住槽之后，打开置顶贴图窗口。
+    fn flush_pin(&mut self) {
+        let Some((rect, image)) = self.overlay.as_mut().and_then(|o| o.take_pin()) else {
+            return;
+        };
+        self.pins.add(rect, image);
+    }
+
+    pub(crate) fn on_pin_mouse(&mut self, hwnd: HWND, msg: u32, lparam: LPARAM) {
+        self.pins.on_mouse(hwnd, msg, lparam);
+    }
+
+    pub(crate) fn on_pin_wheel(&mut self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+        self.pins.on_wheel(hwnd, wparam, lparam);
+    }
+
+    pub(crate) fn close_pin(&mut self, hwnd: HWND) {
+        self.pins.close(hwnd);
+    }
+
+    pub(crate) fn paint_pin(&mut self, hwnd: HWND) -> bool {
+        self.pins.paint(hwnd)
+    }
+
+    pub(crate) fn pin_menu_count(&self, hwnd: HWND) -> Option<usize> {
+        self.pins.contains(hwnd).then(|| self.pins.count())
+    }
+
+    pub(crate) fn on_pin_command(&mut self, hwnd: HWND, wparam: WPARAM) {
+        if let Some(PinAction::Save(image)) = self.pins.command(hwnd, wparam) {
+            self.pending_save = Some(image);
+            unsafe {
+                let _ = PostMessageW(Some(self.main), WM_APP_SAVE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     /// 显示设置变了（插拔显示器、改分辨率、方向、缩放）。马上释放旧遮罩，
     /// 等设置稳定下来再重建：切换过程中会连续来好几次通知，那时 DXGI 看到的布局也可能还没更新。
     /// 这期间按热键会当场重建，不用等。
     fn on_display_change(&mut self) {
         eprintln!("[app] display changed, rebuild in {REBUILD_DELAY_MS}ms");
+        if self.precompute_active {
+            self.precompute_active = false;
+            self.worker.cancel_precompute();
+        }
         self.overlay = None;
         unsafe {
             SetTimer(Some(self.main), TIMER_REBUILD, REBUILD_DELAY_MS, None);
@@ -359,13 +459,13 @@ impl App {
 
     /// 左键和「截图」走 on_hotkey。右键把主窗口和坐标交回去再弹菜单，
     /// 不然菜单命令进来时还拿着 App 的借用。
-    fn on_tray(&mut self, wparam: WPARAM, lparam: LPARAM) -> Option<(HWND, i32, i32)> {
+    fn on_tray(&mut self, wparam: WPARAM, lparam: LPARAM) -> Option<(HWND, i32, i32, usize)> {
         match self.tray.as_ref()?.on_message(wparam, lparam)? {
             TrayEvent::Capture => {
                 self.on_hotkey();
                 None
             }
-            TrayEvent::Menu(x, y) => Some((self.main, x, y)),
+            TrayEvent::Menu(x, y) => Some((self.main, x, y, self.pins.count())),
         }
     }
 
@@ -373,6 +473,10 @@ impl App {
         match wparam.0 as u16 as u32 {
             ID_CAPTURE => {
                 self.on_hotkey();
+                true
+            }
+            ID_CLOSE_PINS => {
+                self.pins.close_all();
                 true
             }
             ID_EXIT => {
@@ -453,14 +557,15 @@ unsafe extern "system" fn main_proc(
     }
     if msg == WM_APP_TRAY {
         let menu_at = with_app(|app| app.on_tray(wparam, lparam)).flatten();
-        if let Some((owner, x, y)) = menu_at {
-            Tray::popup_menu(owner, x, y);
+        if let Some((owner, x, y, pin_count)) = menu_at {
+            Tray::popup_menu(owner, x, y, pin_count);
         }
         return LRESULT(0);
     }
     let handled = match msg {
         WM_HOTKEY | WM_APP_HOTKEY => with_app(|app| app.on_hotkey()),
         WM_APP_RESULT => with_app(|app| app.on_worker_result()),
+        WM_APP_PRECOMPUTE => with_app(|app| app.on_precompute(wparam.0 as u64)),
         WM_DISPLAYCHANGE => with_app(|app| app.on_display_change()),
         WM_TIMER => with_app(|app| app.on_timer(wparam.0).then_some(())).flatten(),
         WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),

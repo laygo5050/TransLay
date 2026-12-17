@@ -3,12 +3,13 @@
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, w};
+use windows::core::{Error, HSTRING, w};
 
 use crate::app::WM_APP_TRAY;
 
 pub const ID_CAPTURE: u32 = 1;
 pub const ID_EXIT: u32 = 2;
+pub const ID_CLOSE_PINS: u32 = 3;
 
 const TIP: &str = "TransLay - Win+Shift+A 截图";
 const TRAY_ID: u32 = 1;
@@ -82,7 +83,7 @@ impl Tray {
     }
 
     /// 在鼠标位置弹出菜单。不要在拿着 App 借用的时候调用。
-    pub fn popup_menu(hwnd: HWND, x: i32, y: i32) {
+    pub fn popup_menu(hwnd: HWND, x: i32, y: i32, pin_count: usize) {
         unsafe {
             let menu = match CreatePopupMenu() {
                 Ok(menu) => menu,
@@ -97,6 +98,10 @@ impl Tray {
                 ID_CAPTURE as usize,
                 w!("截图\tWin+Shift+A"),
             );
+            if pin_count > 0 {
+                let label = HSTRING::from(format!("关闭全部贴图 ({pin_count})"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_CLOSE_PINS as usize, &label);
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT as usize, w!("退出 TransLay"));
             // 不设成前台窗口的话，点菜单外面菜单不会消失。

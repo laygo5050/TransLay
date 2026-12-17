@@ -83,6 +83,7 @@ pub enum ToolbarCmd {
     Translate,
     CopyText,
     Save,
+    Pin,
     Close,
     Copy,
 }
@@ -102,6 +103,7 @@ enum Item {
     Translate,
     CopyText,
     Save,
+    Pin,
     Close,
     Copy,
 }
@@ -586,7 +588,7 @@ fn group_of(item: Item) -> u8 {
         Item::Tool(_) => 0,
         Item::Undo => 1,
         Item::Translate | Item::CopyText => 2,
-        Item::Save | Item::Close | Item::Copy => 3,
+        Item::Save | Item::Pin | Item::Close | Item::Copy => 3,
     }
 }
 
@@ -788,6 +790,7 @@ fn tip_text(view: &View, item: Item) -> String {
         },
         Item::CopyText => "复制译文文字".to_string(),
         Item::Save => "保存（Ctrl+S）".to_string(),
+        Item::Pin => "钉在屏幕上（Ctrl+P）".to_string(),
         Item::Close => "关闭（Esc）".to_string(),
         Item::Copy => "复制图片（回车）".to_string(),
     }
@@ -805,6 +808,7 @@ fn icon_cp(item: Item) -> Option<u32> {
         Item::Translate => 0xF2B7,
         Item::CopyText => 0xE8C8,
         Item::Save => 0xE74E,
+        Item::Pin => 0xE718,
         Item::Close => 0xE711,
         Item::Copy => 0xE73E,
     })
@@ -837,7 +841,7 @@ fn groups(view: &View) -> Vec<Vec<Item>> {
         tools,
         vec![Item::Undo],
         translate,
-        vec![Item::Save, Item::Close, Item::Copy],
+        vec![Item::Save, Item::Pin, Item::Close, Item::Copy],
     ]
 }
 
@@ -1781,6 +1785,7 @@ fn on_up(hwnd: HWND, lparam: LPARAM) {
         Target::Item(Item::Translate) => ToolbarCmd::Translate,
         Target::Item(Item::CopyText) => ToolbarCmd::CopyText,
         Target::Item(Item::Save) => ToolbarCmd::Save,
+        Target::Item(Item::Pin) => ToolbarCmd::Pin,
         Target::Item(Item::Close) => ToolbarCmd::Close,
         Target::Item(Item::Copy) => ToolbarCmd::Copy,
         Target::Width(level) => ToolbarCmd::Width(level),
@@ -2201,7 +2206,7 @@ mod tests {
     fn idle_bar_insets_buttons_past_the_shadow() {
         let gfx = Gfx::new().unwrap();
         let geom = layout_bar(&gfx, &idle_view(), 96, false).unwrap();
-        assert_eq!(geom.buttons.len(), 11);
+        assert_eq!(geom.buttons.len(), 12);
         assert_eq!(geom.bar.left, SHADOW);
         assert_eq!(geom.buttons[0].rect.left, SHADOW + PAD);
         assert_eq!(geom.buttons[0].item, Item::Tool(Tool::Rect));
@@ -2218,7 +2223,7 @@ mod tests {
             ..idle_view()
         };
         let geom = layout_bar(&gfx, &done, 96, false).unwrap();
-        assert_eq!(geom.buttons.len(), 12);
+        assert_eq!(geom.buttons.len(), 13);
         assert!(geom.buttons.iter().any(|b| b.item == Item::CopyText));
     }
 

@@ -135,8 +135,15 @@ pub struct Overlay {
     translated: Option<(Image, String)>,
     /// 保存：收起遮罩前合成好的图，主窗口拿去弹对话框。
     to_save: Option<Image>,
+    /// 钉住：收起遮罩前合成好的选区位置和图，主窗口拿去创建贴图窗口。
+    to_pin: Option<(RECT, Image)>,
     /// 缓存 WM_CHAR 收到的 UTF-16 高代理项，等低代理项到达再拼出完整字符。
     pending_surrogate: Option<u16>,
+    /// 本次弹出时鼠标所在的屏幕索引（提前计算用）。
+    active_screen: usize,
+    /// 拖动或定下选区时通知后台提前识别完整落入其中的行。
+    precompute_hint: Option<RECT>,
+    last_hint_at: Option<Instant>,
 }
 
 /// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
@@ -220,12 +227,46 @@ impl Overlay {
             original: None,
             translated: None,
             to_save: None,
+            to_pin: None,
             pending_surrogate: None,
+            active_screen: 0,
+            precompute_hint: None,
+            last_hint_at: None,
         })
     }
 
     pub fn screen_count(&self) -> usize {
         self.screens.len()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// 读回本次弹出时鼠标所在屏幕的整屏画面，供后台提前检测文字。
+    pub fn read_active_screen(&self) -> Option<(RECT, u32, Image)> {
+        if !self.visible {
+            return None;
+        }
+        let s = self.screens.get(self.active_screen)?;
+        let local = RECT {
+            left: 0,
+            top: 0,
+            right: s.cap.width() as i32,
+            bottom: s.cap.height() as i32,
+        };
+        let image = s.cap.read_region(local).ok()?;
+        let dpi = unsafe { GetDpiForWindow(s.hwnd) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        Some((s.cap.rect, dpi, image))
+    }
+
+    pub fn gfx(&self) -> Rc<Gfx> {
+        self.gfx.clone()
+    }
+
+    pub fn take_precompute_hint(&mut self) -> Option<RECT> {
+        self.precompute_hint.take()
     }
 
     /// 抓下每块屏幕并显示遮罩。遮罩已经显示时什么也不做。
@@ -250,6 +291,9 @@ impl Overlay {
         self.sel = Sel::None;
         // 鼠标所在的屏幕最先显示并拿前台，用户最先看的是它
         let first = self.screen_at_cursor();
+        self.active_screen = first;
+        self.precompute_hint = None;
+        self.last_hint_at = None;
         let s = &mut self.screens[first];
         s.update_border();
         // 先在隐藏状态下画好，显示出来的第一帧就是新画面
@@ -302,6 +346,8 @@ impl Overlay {
         self.original = None;
         self.translated = None;
         self.pending_surrogate = None;
+        self.precompute_hint = None;
+        self.last_hint_at = None;
         if !self.visible {
             self.sel = Sel::None;
             return;
@@ -367,6 +413,16 @@ impl Overlay {
                 if let Sel::Dragging { anchor, .. } = self.sel {
                     self.sel = Sel::Dragging { anchor, cur: pt };
                     self.render();
+                    if let Some(r) = self.sel_rect()
+                        && r.right - r.left >= 16
+                        && r.bottom - r.top >= 16
+                        && self
+                            .last_hint_at
+                            .is_none_or(|t| t.elapsed().as_millis() >= 60)
+                    {
+                        self.precompute_hint = Some(r);
+                        self.last_hint_at = Some(Instant::now());
+                    }
                 }
             }
             WM_LBUTTONUP => {
@@ -382,6 +438,8 @@ impl Overlay {
                     };
                     self.render();
                     if let Sel::Done(r) = self.sel {
+                        self.precompute_hint = Some(r);
+                        self.last_hint_at = Some(Instant::now());
                         self.show_toolbar(r);
                     }
                 }
@@ -454,6 +512,7 @@ impl Overlay {
             ToolbarCmd::Copy => self.copy_image(),
             ToolbarCmd::CopyText => self.copy_text(),
             ToolbarCmd::Save => self.begin_save(),
+            ToolbarCmd::Pin => self.begin_pin(),
             ToolbarCmd::Close => self.hide(),
             ToolbarCmd::Tool(_) => self.apply_tool(),
             ToolbarCmd::Undo => {
@@ -558,6 +617,7 @@ impl Overlay {
             VK_C if ctrl && shift => self.copy_text(),
             VK_C if ctrl => self.copy_image(),
             VK_S if ctrl => self.begin_save(),
+            VK_P if ctrl => self.begin_pin(),
             _ => {}
         }
     }
@@ -677,6 +737,10 @@ impl Overlay {
         self.to_save.take()
     }
 
+    pub fn take_pin(&mut self) -> Option<(RECT, Image)> {
+        self.to_pin.take()
+    }
+
     /// 复制当前画面（画布开着就用合成图，否则读回选区）到剪贴板，然后收起。
     fn copy_image(&mut self) {
         let Sel::Done(r) = self.sel else { return };
@@ -733,6 +797,23 @@ impl Overlay {
                 self.hide();
             }
             Err(e) => eprintln!("[overlay] save read failed: {e}"),
+        }
+    }
+
+    /// 合成图放进待钉住槽，收起遮罩，由主窗口打开贴图窗口。
+    fn begin_pin(&mut self) {
+        let Sel::Done(r) = self.sel else { return };
+        let image = if self.board.is_visible() {
+            self.board.compose()
+        } else {
+            self.read(r)
+        };
+        match image {
+            Ok(image) => {
+                self.to_pin = Some((r, image));
+                self.hide();
+            }
+            Err(e) => eprintln!("[overlay] pin read failed: {e}"),
         }
     }
 

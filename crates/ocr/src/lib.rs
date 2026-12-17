@@ -213,8 +213,8 @@ impl Engine {
         })
     }
 
-    /// 检测 + 识别，结果按阅读顺序
-    pub fn recognize(&mut self, img: &Image<'_>, opts: &Options) -> Result<(Vec<Line>, Timing)> {
+    /// 仅运行文字检测，返回按阅读顺序排好的像素矩形 `[x0, y0, x1, y1]` 与检测阶段耗时
+    pub fn detect(&mut self, img: &Image<'_>, opts: &Options) -> Result<(Vec<[i32; 4]>, Timing)> {
         let start = Instant::now();
         check_image(img)?;
         let t = Instant::now();
@@ -252,19 +252,60 @@ impl Engine {
             },
         );
         let det_post = elapsed_ms(t);
+        let rects = boxes.into_iter().map(|b| b.rect).collect();
+        Ok((
+            rects,
+            Timing {
+                det_pre,
+                det_run,
+                det_post,
+                total: elapsed_ms(start),
+                ..Timing::default()
+            },
+        ))
+    }
+
+    /// 对指定的像素矩形 `[x0, y0, x1, y1]` 逐框裁剪并识别，保持输入顺序（跳过空白或低置信度行）
+    pub fn recognize_rects(
+        &mut self,
+        img: &Image<'_>,
+        rects: &[[i32; 4]],
+        opts: &Options,
+    ) -> Result<(Vec<Line>, Timing)> {
+        let start = Instant::now();
+        check_image(img)?;
+        if rects.is_empty() {
+            return Ok((Vec::new(), Timing::default()));
+        }
         let t = Instant::now();
-        let samples = rec::crop_boxes(img, &boxes);
+        let samples = rec::crop_rects(img, rects);
         let mut rec_pre = elapsed_ms(t);
         let (lines, pre2, rec_run) = self.recognize_samples(samples, opts)?;
         rec_pre += pre2;
         Ok((
             lines,
             Timing {
-                det_pre,
-                det_run,
-                det_post,
                 rec_pre,
                 rec_run,
+                total: elapsed_ms(start),
+                ..Timing::default()
+            },
+        ))
+    }
+
+    /// 检测 + 识别，结果按阅读顺序
+    pub fn recognize(&mut self, img: &Image<'_>, opts: &Options) -> Result<(Vec<Line>, Timing)> {
+        let start = Instant::now();
+        let (rects, det_timing) = self.detect(img, opts)?;
+        let (lines, rec_timing) = self.recognize_rects(img, &rects, opts)?;
+        Ok((
+            lines,
+            Timing {
+                det_pre: det_timing.det_pre,
+                det_run: det_timing.det_run,
+                det_post: det_timing.det_post,
+                rec_pre: rec_timing.rec_pre,
+                rec_run: rec_timing.rec_run,
                 total: elapsed_ms(start),
             },
         ))
