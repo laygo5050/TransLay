@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::app::WM_APP_RESULT;
+use crate::app::{WM_APP_MODELS_RELEASED, WM_APP_RESULT};
 use crate::capture::Image;
 use crate::gfx::Gfx;
 use crate::layout::{self, Block, Part};
@@ -18,7 +19,15 @@ use crate::{paint, para};
 
 /// 距离最后一次 prepare 或 process 这么久，就释放两个引擎。两个模型加起来要占几百 MB；
 /// 重新加载约 1 秒，但每次弹出遮罩都会先 prepare，加载在用户拖选区的时候就做完了，所以可以放得勤一些。
+/// 测试时用环境变量 TRANSLAY_IDLE_MS 改短。
 const IDLE: Duration = Duration::from_secs(2 * 60);
+
+/// 有没有模型（OCR 或翻译）加载着。主线程据此判断进程是不是彻底闲下来了。
+static MODELS_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn models_loaded() -> bool {
+    MODELS_LOADED.load(Ordering::Relaxed)
+}
 
 pub struct Job {
     pub id: u64,
@@ -271,6 +280,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Outcome>, notify: isize) {
                 Err(RecvTimeoutError::Timeout) => {
                     engines.release_idle();
                     precompute = None;
+                    let hwnd = HWND(notify as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(hwnd), WM_APP_MODELS_RELEASED, WPARAM(0), LPARAM(0));
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -409,6 +423,7 @@ impl Engines {
             }
         }
         // 加载失败时两个都是 None，没有东西要释放，也不开始计时
+        MODELS_LOADED.store(self.ocr.is_some() || self.mt.is_some(), Ordering::Relaxed);
         self.touch();
     }
 
@@ -763,7 +778,7 @@ impl Engines {
         if self.ocr.is_none() && self.mt.is_none() {
             return None;
         }
-        Some(IDLE.saturating_sub(started.elapsed()))
+        Some(idle_after().saturating_sub(started.elapsed()))
     }
 
     fn release_idle(&mut self) {
@@ -773,10 +788,21 @@ impl Engines {
         self.ocr = None;
         self.mt = None;
         self.last_used = None;
+        MODELS_LOADED.store(false, Ordering::Relaxed);
         eprintln!("[worker] idle release");
         crate::mem::compact_heap();
         crate::mem::log("models released");
     }
+}
+
+fn idle_after() -> Duration {
+    static CELL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        std::env::var("TRANSLAY_IDLE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(IDLE, Duration::from_millis)
+    })
 }
 
 /// 先找 exe 旁边的 models，没有再用仓库里的。

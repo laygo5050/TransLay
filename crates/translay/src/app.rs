@@ -44,6 +44,8 @@ pub const WM_APP_SAVE: u32 = WM_APP + 4;
 pub const WM_APP_PRECOMPUTE: u32 = WM_APP + 5;
 /// 遮罩休眠时，钩子线程看到 Win+Shift 按下就发这条，主窗口提前重建遮罩。
 pub const WM_APP_PREWARM: u32 = WM_APP + 6;
+/// 工作线程因为空闲释放了模型。遮罩也在休眠的话，把工作集交还给系统。
+pub const WM_APP_MODELS_RELEASED: u32 = WM_APP + 7;
 
 const MAIN_CLASS: windows::core::PCWSTR = w!("TransLay.Main");
 
@@ -402,6 +404,16 @@ impl App {
         crate::hotkey::arm_prewarm(true);
         crate::mem::compact_heap();
         crate::mem::log("overlay asleep");
+        self.trim_if_idle();
+    }
+
+    /// 遮罩休眠且模型都已释放：进程彻底闲下来了，把工作集交还给系统，见 `mem::trim_working_set`。
+    /// 两件事谁后发生，谁来调这里。
+    fn trim_if_idle(&mut self) {
+        if self.asleep && self.overlay.is_none() && !crate::worker::models_loaded() {
+            crate::mem::trim_working_set();
+            crate::mem::log("working set trimmed");
+        }
     }
 
     /// 休眠中按下了 Win+Shift：多半马上要按 A，先把遮罩建起来。
@@ -665,6 +677,7 @@ unsafe extern "system" fn main_proc(
         WM_APP_RESULT => with_app(|app| app.on_worker_result()),
         WM_APP_PRECOMPUTE => with_app(|app| app.on_precompute(wparam.0 as u64)),
         WM_APP_PREWARM => with_app(|app| app.on_prewarm()),
+        WM_APP_MODELS_RELEASED => with_app(|app| app.trim_if_idle()),
         WM_DISPLAYCHANGE => with_app(|app| app.on_display_change()),
         WM_TIMER => with_app(|app| app.on_timer(wparam.0).then_some(())).flatten(),
         WM_COMMAND => with_app(|app| app.on_command(wparam).then_some(())).flatten(),
