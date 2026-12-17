@@ -115,7 +115,7 @@ if (-not (Test-Path $pcreLib)) {
 }
 
 # --- Bergamot + translay_bergamot.dll ---
-$env:_CL_ = '/WX- /DPCRE2_STATIC'
+$env:_CL_ = '/WX- /DPCRE2_STATIC /utf-8'
 if ($Reconfigure -or -not (Test-Path (Join-Path $bergamotBuild 'build.ninja'))) {
     Invoke-Native cmake @('-G', 'Ninja', '-S', $inference, '-B', $bergamotBuild, '-DCMAKE_BUILD_TYPE=Release',
         '-DGIT_SUBMODULE=OFF', '-DCOMPILE_CUDA=OFF', '-DUSE_MKL=OFF', '-DUSE_RUY=ON', '-DUSE_RUY_SGEMM=ON',

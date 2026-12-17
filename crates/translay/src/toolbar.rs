@@ -470,9 +470,17 @@ fn reposition(hwnd: HWND) {
         draft.bar.right - draft.bar.left,
         draft.bar.bottom - draft.bar.top,
     );
-    let (x, y) = place(sel, screen, bar_size, px(SEL_GAP, dpi));
-    // 按钮栏整条都在选区上方时，属性条再放到按钮栏上方。
-    let above = view.tool.is_some() && i64::from(y) + i64::from(bar_size.1) <= i64::from(sel.top);
+    let props_size = draft
+        .props
+        .map_or((0, 0), |p| (p.right - p.left, p.bottom - p.top));
+    let (above, (x, y)) = choose_props_above_and_origin(
+        sel,
+        screen,
+        bar_size,
+        props_size,
+        px(SEL_GAP, dpi),
+        px(PROP_GAP, dpi),
+    );
     let geom = if above {
         match layout_bar(&gfx, &view, dpi, true) {
             Ok(geom) => geom,
@@ -1963,6 +1971,50 @@ fn place(sel: RECT, screen: RECT, size: (i32, i32), gap: i32) -> (i32, i32) {
     (x, y)
 }
 
+/// 决定属性条放在按钮栏上方还是下方，并把按钮栏 + 属性条联合区域夹回屏幕内。
+fn choose_props_above_and_origin(
+    sel: RECT,
+    screen: RECT,
+    bar_size: (i32, i32),
+    props_size: (i32, i32),
+    sel_gap: i32,
+    prop_gap: i32,
+) -> (bool, (i32, i32)) {
+    let (mut x, mut y) = place(sel, screen, bar_size, sel_gap);
+    if props_size.1 <= 0 {
+        return (false, (x, y));
+    }
+    let bar_above_sel = i64::from(y) + i64::from(bar_size.1) <= i64::from(sel.top);
+    let fits_above =
+        i64::from(y) - i64::from(prop_gap) - i64::from(props_size.1) >= i64::from(screen.top);
+    let fits_below =
+        i64::from(y) + i64::from(bar_size.1) + i64::from(prop_gap) + i64::from(props_size.1)
+            <= i64::from(screen.bottom);
+    let props_above = if bar_above_sel {
+        fits_above
+    } else {
+        !fits_below && fits_above
+    };
+
+    let total_w = bar_size.0.max(props_size.0);
+    let max_x = screen.right - total_w;
+    x = if max_x < screen.left {
+        screen.left
+    } else {
+        x.clamp(screen.left, max_x)
+    };
+
+    let total_h = bar_size.1 + prop_gap + props_size.1;
+    let max_top = (screen.bottom - total_h).max(screen.top);
+    if props_above {
+        let combined_top = (y - prop_gap - props_size.1).clamp(screen.top, max_top);
+        y = combined_top + prop_gap + props_size.1;
+    } else {
+        y = y.clamp(screen.top, max_top);
+    }
+    (props_above, (x, y))
+}
+
 /// 各按钮的矩形（按钮栏内坐标）。从 0 开始首尾相接，右、下边不属于这个按钮。
 #[cfg(test)]
 fn layout(widths: &[i32], height: i32) -> Vec<RECT> {
@@ -2068,6 +2120,46 @@ mod tests {
     fn place_larger_than_screen_pins_to_origin() {
         let (x, y) = place(rc(10, 20, 80, 100), rc(10, 20, 100, 200), (500, 400), 4);
         assert_eq!((x, y), (10, 20));
+    }
+
+    #[test]
+    fn props_bar_clamps_within_screen_edges() {
+        let screen = rc(0, 0, 1920, 1080);
+        let bar_size = (420, 40);
+        let props_size = (360, 36);
+        // 选区贴近屏幕上沿、下沿几乎满屏：按钮栏在选区上方 y=4，属性条上方放不下应切到下方且不越界
+        let (above, (x, y)) = choose_props_above_and_origin(
+            rc(100, 50, 800, 1070),
+            screen,
+            bar_size,
+            props_size,
+            6,
+            6,
+        );
+        assert!(!above);
+        assert!(x >= screen.left && x + bar_size.0.max(props_size.0) <= screen.right);
+        assert!(y >= screen.top);
+        assert!(y + bar_size.1 + 6 + props_size.1 <= screen.bottom);
+
+        // 选区贴屏幕下沿且上方放得下：属性条放上方且不越界
+        let (above, (_x, y)) = choose_props_above_and_origin(
+            rc(100, 900, 800, 1080),
+            screen,
+            bar_size,
+            props_size,
+            6,
+            6,
+        );
+        assert!(above);
+        assert!(y - 6 - props_size.1 >= screen.top);
+        assert!(y + bar_size.1 <= screen.bottom);
+
+        // 选区从 top=0 开始：属性条放下方也不越界
+        let (above, (_x, y)) =
+            choose_props_above_and_origin(rc(100, 0, 800, 45), screen, bar_size, props_size, 6, 6);
+        assert!(!above);
+        assert!(y >= screen.top);
+        assert!(y + bar_size.1 + 6 + props_size.1 <= screen.bottom);
     }
 
     #[test]

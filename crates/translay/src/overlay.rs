@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{
-    CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -134,6 +135,8 @@ pub struct Overlay {
     translated: Option<(Image, String)>,
     /// 保存：收起遮罩前合成好的图，主窗口拿去弹对话框。
     to_save: Option<Image>,
+    /// 缓存 WM_CHAR 收到的 UTF-16 高代理项，等低代理项到达再拼出完整字符。
+    pending_surrogate: Option<u16>,
 }
 
 /// 一块显示器上的遮罩窗口，以及它的截屏和交换链。
@@ -217,6 +220,7 @@ impl Overlay {
             original: None,
             translated: None,
             to_save: None,
+            pending_surrogate: None,
         })
     }
 
@@ -297,6 +301,7 @@ impl Overlay {
         self.phase = Phase::Idle;
         self.original = None;
         self.translated = None;
+        self.pending_surrogate = None;
         if !self.visible {
             self.sel = Sel::None;
             return;
@@ -396,17 +401,26 @@ impl Overlay {
                 }
             }
             WM_KEYDOWN => self.on_key(wparam, lparam),
+            WM_KEYUP => {
+                if VIRTUAL_KEY(wparam.0 as u16) == VK_SHIFT {
+                    self.board.refresh_draft();
+                }
+            }
             WM_CHAR => {
-                if self.board.is_editing()
-                    && let Some(ch) = char::from_u32(wparam.0 as u32)
-                {
-                    match ch {
-                        '\r' => self.board.insert_char('\n'),
-                        '\u{8}' => self.board.backspace(),
-                        ch if !ch.is_control() => self.board.insert_char(ch),
-                        _ => {}
+                if self.board.is_editing() {
+                    let unit = wparam.0 as u16;
+                    if let Some(ch) = decode_utf16_unit(&mut self.pending_surrogate, unit) {
+                        match ch {
+                            '\r' => self.board.insert_char('\n'),
+                            '\u{8}' => self.board.backspace(),
+                            ch if !ch.is_control() => self.board.insert_char(ch),
+                            _ => {}
+                        }
+                        place_ime(hwnd, self.board.ime_point(hwnd));
+                        self.toolbar.set_can_undo(self.board.can_undo());
                     }
-                    self.toolbar.set_can_undo(self.board.can_undo());
+                } else {
+                    self.pending_surrogate = None;
                 }
             }
             WM_IME_STARTCOMPOSITION => {
@@ -415,6 +429,12 @@ impl Overlay {
                 } else {
                     return None;
                 }
+            }
+            WM_IME_COMPOSITION => {
+                if self.board.is_editing() {
+                    place_ime(hwnd, self.board.ime_point(hwnd));
+                }
+                return None;
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             // 不按系统建议改窗口大小：遮罩始终和屏幕一样大，边框宽度在弹出时按新 DPI 算
@@ -467,6 +487,9 @@ impl Overlay {
         match msg {
             WM_TIMER => self.board.blink(),
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED => {
+                if msg == WM_LBUTTONDOWN {
+                    self.pending_surrogate = None;
+                }
                 self.board.handle_mouse(msg, lparam);
             }
             _ => return false,
@@ -485,15 +508,28 @@ impl Overlay {
         let ctrl = key_down(VK_CONTROL);
         if self.board.is_editing() {
             match vk {
-                VK_ESCAPE => self.board.cancel_text(),
-                VK_RETURN if ctrl => self.board.commit_text(),
-                VK_Z if ctrl => self.board.undo(),
+                VK_ESCAPE => {
+                    self.pending_surrogate = None;
+                    self.board.cancel_text();
+                }
+                VK_RETURN if ctrl => {
+                    self.pending_surrogate = None;
+                    self.board.commit_text();
+                }
+                VK_Z if ctrl => {
+                    self.pending_surrogate = None;
+                    self.board.undo();
+                }
                 _ => {}
             }
             self.toolbar.set_can_undo(self.board.can_undo());
             return;
         }
         if key_repeat(lparam) {
+            return;
+        }
+        if vk == VK_SHIFT {
+            self.board.refresh_draft();
             return;
         }
         let alt = key_down(VK_MENU);
@@ -768,6 +804,7 @@ impl Overlay {
         self.phase = Phase::Idle;
         self.original = None;
         self.translated = None;
+        self.pending_surrogate = None;
         self.board.hide();
     }
 
@@ -1116,6 +1153,20 @@ fn tool_key(vk: VIRTUAL_KEY) -> Option<Tool> {
     })
 }
 
+fn decode_utf16_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending = Some(unit);
+        None
+    } else if (0xDC00..=0xDFFF).contains(&unit) {
+        let hi = pending.take()?;
+        let code = 0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(unit - 0xDC00);
+        char::from_u32(code)
+    } else {
+        *pending = None;
+        char::from_u32(u32::from(unit))
+    }
+}
+
 fn place_ime(hwnd: HWND, pt: Option<POINT>) {
     let Some(pt) = pt else {
         return;
@@ -1131,6 +1182,13 @@ fn place_ime(hwnd: HWND, pt: Option<POINT>) {
             rcArea: RECT::default(),
         };
         let _ = ImmSetCompositionWindow(himc, &form);
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: pt,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCandidateWindow(himc, &cand);
         let _ = ImmReleaseContext(hwnd, himc);
     }
 }
@@ -1306,5 +1364,25 @@ mod tests {
         let tied = [rc(0, 0, 50, 80), rc(100, 0, 150, 80)];
         assert_eq!(screen_for_corner(&tied, rc(0, 0, 150, 200)), Some(0));
         assert_eq!(screen_for_corner(&screens, rc(400, 400, 500, 500)), None);
+    }
+
+    #[test]
+    fn utf16_surrogate_pairs_decode_cleanly() {
+        let mut pending = None;
+        assert_eq!(decode_utf16_unit(&mut pending, b'A' as u16), Some('A'));
+        assert_eq!(pending, None);
+        assert_eq!(decode_utf16_unit(&mut pending, '中' as u16), Some('中'));
+        // 😀 = U+1F600 -> 0xD83D 0xDE00
+        assert_eq!(decode_utf16_unit(&mut pending, 0xD83D), None);
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(decode_utf16_unit(&mut pending, 0xDE00), Some('😀'));
+        assert_eq!(pending, None);
+        // 孤立低代理应被忽略
+        assert_eq!(decode_utf16_unit(&mut pending, 0xDE00), None);
+        assert_eq!(pending, None);
+        // 高代理后直接跟普通字符，清空残留代理并输出普通字符
+        assert_eq!(decode_utf16_unit(&mut pending, 0xD83D), None);
+        assert_eq!(decode_utf16_unit(&mut pending, b'x' as u16), Some('x'));
+        assert_eq!(pending, None);
     }
 }

@@ -229,6 +229,13 @@ impl Board {
         }
     }
 
+    /// 拖动过程中按住或松开 Shift 时重画预览（正方形 / 正圆约束）。
+    pub fn refresh_draft(&mut self) {
+        if self.visible && self.draft.is_some() {
+            self.redraw();
+        }
+    }
+
     pub fn undo(&mut self) {
         if self.editing.is_some() {
             self.cancel_text();
