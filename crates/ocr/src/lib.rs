@@ -282,7 +282,7 @@ fn decode_rec(
     tensor: Vec<f32>,
     n: usize,
     width: u32,
-) -> Result<Vec<(String, f32)>> {
+) -> Result<Vec<rec::Decoded>> {
     run_f32(
         session,
         tensor,
@@ -290,6 +290,29 @@ fn decode_rec(
         false,
         |shape, data| rec::decode_batch(data, shape, dict),
     )
+}
+
+/// 去掉了行首行尾的图标字符时，把框的左右边界收到剩下的文字上。
+/// 时间步按识别输入的宽度均分：输入是把框等比缩到高 48、右边补齐到 `batch_width`。
+/// 竖排的框转过 90° 识别，时间步对应的是 y，不收。
+fn trimmed_rect(sample: &Sample, d: &rec::Decoded, batch_width: u32) -> [i32; 4] {
+    let mut rect = sample.rect;
+    if sample.rotated || d.steps == 0 || (d.cut_left.is_none() && d.cut_right.is_none()) {
+        return rect;
+    }
+    let ratio = f64::from(sample.width) / f64::from(sample.height);
+    let lw = ((48.0 * ratio).ceil() as u32).clamp(1, batch_width);
+    let px_per_step = f64::from(batch_width) / d.steps as f64;
+    let scale = f64::from(sample.width) / f64::from(lw);
+    let x0 = f64::from(sample.rect[0]);
+    let to_x = |step: f32| (x0 + f64::from(step) * px_per_step * scale).round() as i32;
+    if let Some(step) = d.cut_left {
+        rect[0] = to_x(step).clamp(sample.rect[0], sample.rect[2] - 1);
+    }
+    if let Some(step) = d.cut_right {
+        rect[2] = to_x(step).clamp(rect[0] + 1, sample.rect[2]);
+    }
+    rect
 }
 
 impl Engine {
@@ -497,16 +520,17 @@ impl Engine {
                     chunk.len()
                 )));
             }
-            for (sample, (text, score)) in chunk.iter().zip(decoded) {
-                if text.is_empty() || score < opts.score_thresh {
+            for (sample, d) in chunk.iter().zip(decoded) {
+                if d.text.is_empty() || d.score < opts.score_thresh {
                     continue;
                 }
+                let rect = trimmed_rect(sample, &d, width);
                 pending.push((
                     sample.index,
                     Line {
-                        text,
-                        score,
-                        rect: sample.rect,
+                        text: d.text,
+                        score: d.score,
+                        rect,
                     },
                 ));
             }

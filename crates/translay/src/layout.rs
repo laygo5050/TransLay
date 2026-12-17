@@ -115,10 +115,15 @@ pub fn analyze(img: &Image, parts: &[Part<'_>]) -> Vec<Block> {
             })
         })
         .collect();
-    let mut rows: Vec<Row> = cluster_rows(rows)
+    // 先对每个框去掉行首图标，再按空隙合并同一排的框：图标被框进去时框和框之间看不出空隙，
+    // 同一排隔着图标的几个标签（"□ TransLay  ▭ Local  ⑂ main"）会被拼成一句话去翻译
+    let rows: Vec<Row> = rows
         .into_iter()
         .map(|row| trim_leading_icon(img, row))
         .filter(|row| !row.text.is_empty())
+        .collect();
+    let mut rows: Vec<Row> = cluster_rows(rows)
+        .into_iter()
         .flat_map(|row| split_spaced(img, row))
         .collect();
     refit_trimmed(img, &mut rows);
@@ -441,6 +446,7 @@ fn cluster_rows(mut parts: Vec<Row>) -> Vec<Row> {
                 if joins {
                     row.rect = row.rect.union(&part.rect);
                     row.text = para::join(&row.text, &part.text);
+                    row.trimmed |= part.trimmed;
                     continue;
                 }
                 out.push(cur.take().unwrap());

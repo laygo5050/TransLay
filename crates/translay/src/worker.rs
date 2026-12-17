@@ -198,6 +198,16 @@ fn local_sel_in_screen(sel: RECT, screen: RECT) -> [i32; 4] {
     ]
 }
 
+/// 屏幕内坐标的矩形换算成相对选区左上角的坐标。
+fn to_sel(r: [i32; 4], local_sel: [i32; 4]) -> [i32; 4] {
+    [
+        r[0] - local_sel[0],
+        r[1] - local_sel[1],
+        r[2] - local_sel[0],
+        r[3] - local_sel[1],
+    ]
+}
+
 fn classify_box(b: [i32; 4], local_sel: [i32; 4]) -> BoxRel {
     if b[0] >= local_sel[0] && b[1] >= local_sel[1] && b[2] <= local_sel[2] && b[3] <= local_sel[3]
     {
@@ -910,14 +920,15 @@ fn recognize_with_precompute(
 
     for (idx, &b) in boxes.iter().enumerate() {
         match classify_box(b, local_sel) {
-            BoxRel::Contained(rel) => {
+            // 识别结果的框可能比检测框窄（去掉了行首行尾的图标），用它自己的框，换算到选区坐标
+            BoxRel::Contained(_) => {
                 if let Some(cached) = pc.recognized.get(&idx) {
                     hit += 1;
                     if let Some(line) = cached {
                         lines.push(ocr::Line {
                             text: line.text.clone(),
                             score: line.score,
-                            rect: rel,
+                            rect: to_sel(line.rect, local_sel),
                         });
                     }
                 } else {
@@ -928,7 +939,7 @@ fn recognize_with_precompute(
                         lines.push(ocr::Line {
                             text: line.text.clone(),
                             score: line.score,
-                            rect: rel,
+                            rect: to_sel(line.rect, local_sel),
                         });
                     }
                     pc.recognized.insert(idx, found);

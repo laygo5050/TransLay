@@ -9,6 +9,8 @@ pub(crate) struct Sample {
     pub bgra: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// 竖排的框转过 90° 再识别，识别结果里的位置对应的是 y，不能用来收左右边界
+    pub rotated: bool,
 }
 
 /// 一批的输入宽：ceil(48 × max(min_width/48, 本批最大宽高比))。PaddleOCR 的 min_width 是 320。
@@ -48,6 +50,7 @@ pub(crate) fn crop_rects(img: &Image<'_>, rects: &[[i32; 4]]) -> Vec<Sample> {
                 bgra: rotated,
                 width: nw,
                 height: nh,
+                rotated: true,
             });
         } else {
             out.push(Sample {
@@ -56,6 +59,7 @@ pub(crate) fn crop_rects(img: &Image<'_>, rects: &[[i32; 4]]) -> Vec<Sample> {
                 bgra,
                 width: w,
                 height: h,
+                rotated: false,
             });
         }
     }
@@ -83,6 +87,7 @@ pub(crate) fn whole_image(img: &Image<'_>) -> Sample {
         bgra,
         width: w,
         height: h,
+        rotated: false,
     }
 }
 
@@ -172,11 +177,38 @@ fn argmax(row: &[f32]) -> (usize, f32) {
     (best_i, best_p)
 }
 
+/// 行首行尾低于这个置信度的字符当成图标读出来的，去掉（"□ TransLay"、"8°main"）。
+/// 正常文字的字符几乎都在 0.9 以上，图标读出来的多在 0.4–0.6。
+const EDGE_LOW: f32 = 0.6;
+/// 行首行尾单独成词的一个字符（后面或前面隔着空格），低于这个置信度也去掉：
+/// 笔记本图标会被读成 "B"，置信度 0.82。真的单字母词（A、I）和编号一般在 0.95 以上。
+const EDGE_SOLO: f32 = 0.9;
+/// 每头最多去掉几个字符。再多就更可能是整行字都淡（艺术字、低对比度），一个都不去。
+const EDGE_MAX: usize = 3;
+
+/// 一行的解码结果。
+pub(crate) struct Decoded {
+    pub text: String,
+    pub score: f32,
+    /// 去掉了开头的图标字符时，剩下的文字从哪个时间步开始（可以是小数）
+    pub cut_left: Option<f32>,
+    /// 去掉了结尾的图标字符时，剩下的文字到哪个时间步结束
+    pub cut_right: Option<f32>,
+    /// 这一行的时间步总数
+    pub steps: usize,
+}
+
+/// 一个输出字符：类别、置信度，以及它占的时间步（重复帧合并后的第一帧和最后一帧）。
+struct Piece {
+    class: usize,
+    p: f32,
+    t0: usize,
+    t1: usize,
+}
+
 struct CtcAcc<'a> {
     dict: &'a [String],
-    text: String,
-    sum: f32,
-    kept: u32,
+    pieces: Vec<Piece>,
     prev: usize,
 }
 
@@ -184,82 +216,151 @@ impl<'a> CtcAcc<'a> {
     fn new(dict: &'a [String]) -> Self {
         Self {
             dict,
-            text: String::new(),
-            sum: 0.0,
-            kept: 0,
+            pieces: Vec::new(),
             prev: usize::MAX,
         }
     }
 
-    fn push(&mut self, best_i: usize, best_p: f32) {
+    fn push(&mut self, t: usize, best_i: usize, best_p: f32) {
         if best_i == self.prev {
+            if best_i != 0
+                && let Some(last) = self.pieces.last_mut()
+            {
+                last.t1 = t;
+            }
             return;
         }
         self.prev = best_i;
-        if best_i == 0 {
+        if best_i == 0 || best_i > self.dict.len() + 1 {
             return;
         }
-        let space = self.dict.len() + 1;
-        if best_i == space {
-            self.text.push(' ');
-        } else if (1..=self.dict.len()).contains(&best_i) {
-            self.text.push_str(&self.dict[best_i - 1]);
-        }
-        self.sum += best_p;
-        self.kept += 1;
+        self.pieces.push(Piece {
+            class: best_i,
+            p: best_p,
+            t0: t,
+            t1: t,
+        });
     }
 
-    fn finish(self) -> (String, f32) {
-        let conf = if self.kept == 0 {
+    fn is_space(&self, piece: &Piece) -> bool {
+        piece.class == self.dict.len() + 1
+    }
+
+    /// 在 `[lo, hi)` 里从一头去掉图标字符。`from_left` 时返回新的 lo，否则返回新的 hi。
+    fn trim_from(&self, lo: usize, hi: usize, from_left: bool) -> usize {
+        let at = |k: usize| if from_left { lo + k } else { hi - 1 - k };
+        let n = hi - lo;
+        let mut k = 0usize;
+        let mut removed = 0usize;
+        let mut keep = 0usize;
+        let mut symbol = false;
+        while k < n {
+            let piece = &self.pieces[at(k)];
+            if self.is_space(piece) {
+                k += 1;
+                continue;
+            }
+            let solo = k + 1 < n && self.is_space(&self.pieces[at(k + 1)]);
+            if piece.p < EDGE_LOW || (solo && piece.p < EDGE_SOLO) {
+                removed += 1;
+                symbol |= !self.dict[piece.class - 1]
+                    .chars()
+                    .all(char::is_alphanumeric);
+                k += 1;
+                keep = k;
+                continue;
+            }
+            break;
+        }
+        // 全去光了，或者去得太多：一个都不去
+        if removed == 0 || removed > EDGE_MAX || k >= n {
+            return if from_left { lo } else { hi };
+        }
+        // 紧贴着正文、本身又是字母数字的（"CoI 17" 末尾的 7）多半是真字，只是认得不太准。
+        // 图标要么读出符号（"□"、"8°" 里的 "°"），要么和正文隔着空格（"B Local"）。
+        let separated = k > keep;
+        if !symbol && !separated {
+            return if from_left { lo } else { hi };
+        }
+        if from_left { lo + keep } else { hi - keep }
+    }
+
+    fn finish(self, steps: usize) -> Decoded {
+        let n = self.pieces.len();
+        let lo = self.trim_from(0, n, true);
+        let hi = self.trim_from(lo, n, false);
+        // 被去掉的字符和剩下的第一个（最后一个）字符之间的中点
+        let cut_left = (lo > 0).then(|| {
+            let gone = &self.pieces[lo - 1];
+            let first = self.pieces[lo..hi]
+                .iter()
+                .find(|p| !self.is_space(p))
+                .unwrap_or(&self.pieces[lo]);
+            (gone.t1 + 1 + first.t0) as f32 / 2.0
+        });
+        let cut_right = (hi < n).then(|| {
+            let gone = &self.pieces[hi];
+            let last = self.pieces[lo..hi]
+                .iter()
+                .rev()
+                .find(|p| !self.is_space(p))
+                .unwrap_or(&self.pieces[hi - 1]);
+            (last.t1 + 1 + gone.t0) as f32 / 2.0
+        });
+        let kept = &self.pieces[lo..hi];
+        let mut text = String::new();
+        for piece in kept {
+            if self.is_space(piece) {
+                text.push(' ');
+            } else {
+                text.push_str(&self.dict[piece.class - 1]);
+            }
+        }
+        let score = if kept.is_empty() {
             0.0
         } else {
-            self.sum / self.kept as f32
+            kept.iter().map(|p| p.p).sum::<f32>() / kept.len() as f32
         };
-        (self.text.trim().to_string(), conf)
+        Decoded {
+            text: text.trim().to_string(),
+            score,
+            cut_left,
+            cut_right,
+            steps,
+        }
     }
 }
 
 /// 下标 0 是空白，1..=dict.len() 是字典（从 1 数），dict.len()+1 是空格。
-pub(crate) fn ctc_decode(probs: &[f32], classes: usize, dict: &[String]) -> (String, f32) {
-    if classes == 0 || probs.is_empty() {
-        return (String::new(), 0.0);
-    }
-    let steps = probs.len() / classes;
+pub(crate) fn ctc_decode(probs: &[f32], classes: usize, dict: &[String]) -> Decoded {
+    let steps = probs.len().checked_div(classes).unwrap_or(0);
     let mut acc = CtcAcc::new(dict);
     for t in 0..steps {
         let (best_i, best_p) = argmax(&probs[t * classes..(t + 1) * classes]);
-        acc.push(best_i, best_p);
+        acc.push(t, best_i, best_p);
     }
-    acc.finish()
+    acc.finish(steps)
 }
 
 /// 输出还是 logits 时，每个时间步复制 `classes` 个数做 softmax，不整块复制。
-fn ctc_decode_logits(
-    logits: &[f32],
-    classes: usize,
-    dict: &[String],
-    row: &mut [f32],
-) -> (String, f32) {
-    if classes == 0 || logits.is_empty() {
-        return (String::new(), 0.0);
-    }
-    let steps = logits.len() / classes;
+fn ctc_decode_logits(logits: &[f32], classes: usize, dict: &[String], row: &mut [f32]) -> Decoded {
+    let steps = logits.len().checked_div(classes).unwrap_or(0);
     let mut acc = CtcAcc::new(dict);
     for t in 0..steps {
         let src = &logits[t * classes..(t + 1) * classes];
         row.copy_from_slice(src);
         softmax(row);
         let (best_i, best_p) = argmax(row);
-        acc.push(best_i, best_p);
+        acc.push(t, best_i, best_p);
     }
-    acc.finish()
+    acc.finish(steps)
 }
 
 pub(crate) fn decode_batch(
     data: &[f32],
     shape: &[i64],
     dict: &[String],
-) -> crate::Result<Vec<(String, f32)>> {
+) -> crate::Result<Vec<Decoded>> {
     if shape.len() != 3 {
         return Err(crate::Error(format!("识别输出维度应为 3，实际 {shape:?}")));
     }
@@ -324,35 +425,108 @@ mod tests {
         probs.extend(row(classes, 0, 0.95)); // 空白
         probs.extend(row(classes, 2, 0.6)); // b
         probs.extend(row(classes, 3, 0.5)); // 空格，末尾会被 trim
-        let (text, conf) = ctc_decode(&probs, classes, &dict);
-        assert_eq!(text, "ab");
-        assert!((conf - (0.8 + 0.6 + 0.5) / 3.0).abs() < 1e-5);
+        let d = ctc_decode(&probs, classes, &dict);
+        assert_eq!(d.text, "ab");
+        assert!((d.score - (0.8 + 0.6 + 0.5) / 3.0).abs() < 1e-5);
+        assert_eq!((d.cut_left, d.cut_right, d.steps), (None, None, 6));
 
         // 空白把两个 a 隔开，两个都留
         let mut probs = Vec::new();
         probs.extend(row(classes, 1, 0.7));
         probs.extend(row(classes, 0, 0.9));
-        probs.extend(row(classes, 1, 0.4));
-        let (text, conf) = ctc_decode(&probs, classes, &dict);
-        assert_eq!(text, "aa");
-        assert!((conf - (0.7 + 0.4) / 2.0).abs() < 1e-5);
+        probs.extend(row(classes, 1, 0.65));
+        let d = ctc_decode(&probs, classes, &dict);
+        assert_eq!(d.text, "aa");
+        assert!((d.score - (0.7 + 0.65) / 2.0).abs() < 1e-5);
 
         // 只有空白
         let probs = row(classes, 0, 0.99);
-        let (text, conf) = ctc_decode(&probs, classes, &dict);
-        assert_eq!(text, "");
-        assert_eq!(conf, 0.0);
+        let d = ctc_decode(&probs, classes, &dict);
+        assert_eq!(d.text, "");
+        assert_eq!(d.score, 0.0);
 
         // 首尾空格去掉，中间空格留着；置信度按去掉之前的步算
         let mut probs = Vec::new();
         probs.extend(row(classes, 3, 0.9));
-        probs.extend(row(classes, 1, 0.8));
+        probs.extend(row(classes, 1, 0.95));
         probs.extend(row(classes, 3, 0.6));
-        probs.extend(row(classes, 2, 0.7));
+        probs.extend(row(classes, 2, 0.95));
         probs.extend(row(classes, 3, 0.5));
-        let (text, conf) = ctc_decode(&probs, classes, &dict);
-        assert_eq!(text, "a b");
-        assert!((conf - (0.9 + 0.8 + 0.6 + 0.7 + 0.5) / 5.0).abs() < 1e-5);
+        let d = ctc_decode(&probs, classes, &dict);
+        assert_eq!(d.text, "a b");
+        assert!((d.score - (0.9 + 0.95 + 0.6 + 0.95 + 0.5) / 5.0).abs() < 1e-5);
+    }
+
+    /// 0 空白，1 a，2 b，3 □（当图标），4 空格
+    fn decode_steps(steps: &[(usize, f32)]) -> Decoded {
+        let dict = vec!["a".to_string(), "b".to_string(), "□".to_string()];
+        let mut probs = Vec::new();
+        for &(idx, p) in steps {
+            probs.extend(row(5, idx, p));
+        }
+        ctc_decode(&probs, 5, &dict)
+    }
+
+    #[test]
+    fn edge_icons_are_trimmed() {
+        // "□ ab"：开头低置信度的图标字符去掉，切点在图标最后一帧和 a 第一帧之间
+        let d = decode_steps(&[
+            (3, 0.42),
+            (3, 0.42),
+            (0, 0.9),
+            (4, 0.9),
+            (1, 0.99),
+            (2, 0.99),
+        ]);
+        assert_eq!(d.text, "ab");
+        assert_eq!(d.cut_left, Some((1 + 1 + 4) as f32 / 2.0));
+        assert_eq!(d.cut_right, None);
+        assert!((d.score - (0.9 + 0.99 + 0.99) / 3.0).abs() < 1e-5);
+
+        // "□□ab"：紧贴着的两个低置信度字符
+        let d = decode_steps(&[(3, 0.5), (0, 0.9), (3, 0.55), (1, 0.99), (2, 0.99)]);
+        assert_eq!(d.text, "ab");
+
+        // 单独成词、置信度不够高的一个字符（图标读成字母）：开头结尾都去
+        let d = decode_steps(&[
+            (2, 0.82),
+            (4, 0.9),
+            (1, 0.99),
+            (1, 0.99),
+            (0, 0.9),
+            (1, 0.99),
+            (4, 0.9),
+            (3, 0.85),
+        ]);
+        assert_eq!(d.text, "aa");
+        assert!(d.cut_left.is_some() && d.cut_right.is_some());
+
+        // 置信度高的单字母词留着（"a b"）
+        let d = decode_steps(&[(1, 0.97), (4, 0.9), (2, 0.99)]);
+        assert_eq!(d.text, "a b");
+        assert_eq!((d.cut_left, d.cut_right), (None, None));
+
+        // 中间的低置信度字符不动
+        let d = decode_steps(&[(1, 0.99), (3, 0.3), (2, 0.99)]);
+        assert_eq!(d.text, "a□b");
+
+        // 紧贴着正文的低置信度字母数字留着（"CoI 17" 末尾的 7）
+        let d = decode_steps(&[(1, 0.99), (0, 0.9), (2, 0.99), (1, 0.55)]);
+        assert_eq!(d.text, "aba");
+        assert_eq!(d.cut_right, None);
+    }
+
+    #[test]
+    fn edge_trim_gives_up_when_too_much() {
+        // 整行都低：一个都不去
+        let d = decode_steps(&[(1, 0.55), (0, 0.9), (2, 0.5)]);
+        assert_eq!(d.text, "ab");
+        assert_eq!((d.cut_left, d.cut_right), (None, None));
+
+        // 开头连着 4 个低置信度字符：多半是淡的真字，不去
+        let d = decode_steps(&[(1, 0.5), (2, 0.5), (1, 0.5), (2, 0.5), (1, 0.99), (2, 0.99)]);
+        assert_eq!(d.text, "ababab");
+        assert_eq!(d.cut_left, None);
     }
 
     #[test]
@@ -374,6 +548,7 @@ mod tests {
             bgra: vec![255, 0, 128, 255],
             width: 1,
             height: 1,
+            rotated: false,
         };
         let (data, width) = make_tensor(std::slice::from_ref(&sample), 320);
         assert_eq!(width, 320);

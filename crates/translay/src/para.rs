@@ -1,10 +1,13 @@
 //! 段落文字的拼接，以及判断一段文字要不要送去英译中。
 
-/// 以中日韩文字为主、不该送去英译中的文字返回 true。
+/// 不该送去英译中的文字返回 true：以中日韩文字为主的，或者整段只是一个名字（见 [`looks_like_name`]）。
 ///
 /// 比的是英文单词数和中日韩字数（一个汉字大致相当于一个英文单词），不是字母数：
 /// 中文句子里夹着 `Win+Shift+A`、`Esc` 这样的词，按字母数会被当成英文。
 pub fn skip_translation(text: &str) -> bool {
+    if looks_like_name(text) {
+        return true;
+    }
     let mut words = 0usize;
     let mut cjk = 0usize;
     let mut in_word = false;
@@ -19,6 +22,33 @@ pub fn skip_translation(text: &str) -> bool {
         }
     }
     words == 0 || cjk >= words
+}
+
+/// 整段只有一个英文词，而且看起来是名字、标识符，不是普通的词：
+/// 驼峰（`TransLay`、`GitHub`、`iPhone`）、带数字或 `_ . / \ @ :`（`v1.2`、`file.txt`、`snake_case`）、
+/// 全小写（`main`、`localhost`：界面上正常的标签一般首字母大写，单独一个全小写的词多半是分支名、命令、文件名）。
+/// 这类词单独出现时没有上下文，翻译模型只能按字面翻（`TransLay` → 传输层、`main` → 主要）。
+/// 首字母大写的普通词（`Local`、`Settings`）和全大写的（`OK`、`CANCEL`）照常翻。
+fn looks_like_name(text: &str) -> bool {
+    let word = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, ',' | ';' | '!' | '?' | '"' | '\''));
+    if word.is_empty()
+        || !word.is_ascii()
+        || word.contains(char::is_whitespace)
+        || !word.contains(|c: char| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let camel = word
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    let marked = word
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '_' | '.' | '/' | '\\' | '@' | ':'));
+    let lower = word.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    camel || marked || lower
 }
 
 /// 把两行文字拼起来。行尾连字符断开的单词直接接上；中日韩文字和全角标点旁边不加空格；
@@ -150,5 +180,37 @@ mod tests {
         assert!(skip_translation("快捷键是Win+Shift+A，按 Esc 取消截图。"));
         // 2 个汉字、4 个英文单词：是英文句子
         assert!(!skip_translation("The word 你好 means hello"));
+    }
+
+    #[test]
+    fn single_names_are_not_translated() {
+        for name in [
+            "TransLay",
+            "GitHub",
+            "iPhone",
+            "macOS",
+            "main",
+            "localhost",
+            "dark-mode",
+            "v1.2",
+            "file.txt",
+            "snake_case",
+            "user@host",
+            "C:\\Windows",
+            "main,",
+        ] {
+            assert!(skip_translation(name), "{name}");
+        }
+        for word in [
+            "Local",
+            "Settings",
+            "OK",
+            "CANCEL",
+            "Type / for commands",
+            "open file",
+            "Hello",
+        ] {
+            assert!(!skip_translation(word), "{word}");
+        }
     }
 }
